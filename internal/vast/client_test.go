@@ -42,7 +42,7 @@ func TestSearchCreateDestroy(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL, "test-key")
-	offers, err := c.SearchOffers(20000, 1.20, 32, false)
+	offers, err := c.SearchOffers(Filter{MinVRAMMB: 20000, MaxPrice: 1.20, DiskGB: 32}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

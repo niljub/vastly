@@ -123,17 +123,27 @@ func addModel(input, name, quant string, context int) error {
 			return fmt.Errorf("no GGUF quant tiers found in %s", repo)
 		}
 		if quant == "" {
-			fmt.Println("quant tiers:")
-			for i, t := range tiers {
-				fmt.Printf("  %d) %-16s %s\n", i+1, t.Name, vram.FormatGB(t.Bytes))
+			if stdinIsTTY() {
+				fmt.Println("quant tiers:")
+				for i, t := range tiers {
+					fmt.Printf("  %d) %-16s %s\n", i+1, t.Name, vram.FormatGB(t.Bytes))
+				}
+				fmt.Print("pick a tier number or name: ")
+				line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+				line = strings.TrimSpace(line)
+				if n, err := strconv.Atoi(line); err == nil && n >= 1 && n <= len(tiers) {
+					quant = tiers[n-1].Name
+				} else {
+					quant = line
+				}
 			}
-			fmt.Print("pick a tier number or name: ")
-			line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-			line = strings.TrimSpace(line)
-			if n, err := strconv.Atoi(line); err == nil && n >= 1 && n <= len(tiers) {
-				quant = tiers[n-1].Name
-			} else {
-				quant = line
+			if quant == "" {
+				if t, ok := hf.DefaultTier(tiers); ok {
+					quant = t.Name
+					fmt.Printf("no --quant given; using default tier %s\n", quant)
+				} else {
+					return fmt.Errorf("%s", nonTTYQuantError(tiers))
+				}
 			}
 		}
 		tier, ok := hf.FindTier(tiers, quant)
@@ -180,6 +190,9 @@ func addModel(input, name, quant string, context int) error {
 	if m.MaxContext > 0 && m.DefaultContext > m.MaxContext {
 		m.DefaultContext = m.MaxContext
 	}
+	if existing, ok := catalog.FindExisting(m.Repo, m.Quant); ok {
+		return fmt.Errorf("model already exists as %s (%s %s)", existing.Name, existing.Repo, existing.Quant)
+	}
 	if warn := backend.WarnUnsupported(m.Backend, m.Architecture); warn != "" {
 		_, _ = fmt.Fprintf(os.Stderr, "warning: %s\n", warn)
 	}
@@ -188,10 +201,74 @@ func addModel(input, name, quant string, context int) error {
 	return catalog.Add(m)
 }
 
+func stdinIsTTY() bool {
+	if os.Getenv("VASTLY_NONINTERACTIVE") == "1" {
+		return false
+	}
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+func nonTTYQuantError(tiers []hf.QuantTier) string {
+	var b strings.Builder
+	b.WriteString("stdin is not a terminal; pass --quant with one of: ")
+	for i, t := range tiers {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(t.Name)
+	}
+	return b.String()
+}
+
+type offerFlags struct {
+	minComputeCap   int
+	minCUDA         float64
+	minMemBW        float64
+	minReliability  float64
+	minInetDown     float64
+	allowUnverified bool
+	allowARM        bool
+	allowCMP        bool
+}
+
+func addOfferFlags(cmd *cobra.Command, f *offerFlags) {
+	cmd.Flags().IntVar(&f.minComputeCap, "min-compute-cap", 0, "minimum CUDA compute capability x100 (0 = backend default)")
+	cmd.Flags().Float64Var(&f.minCUDA, "min-cuda", 12.0, "minimum cuda_max_good")
+	cmd.Flags().Float64Var(&f.minMemBW, "min-mem-bw", 400, "minimum GPU memory bandwidth GB/s")
+	cmd.Flags().Float64Var(&f.minReliability, "min-reliability", 0.98, "minimum reliability2")
+	cmd.Flags().Float64Var(&f.minInetDown, "min-inet-down", 200, "minimum host download speed in Mb/s")
+	cmd.Flags().BoolVar(&f.allowUnverified, "allow-unverified", false, "include unverified hosts")
+	cmd.Flags().BoolVar(&f.allowARM, "allow-arm", false, "include non-amd64 hosts")
+	cmd.Flags().BoolVar(&f.allowCMP, "allow-cmp", false, "include CMP mining cards")
+}
+
+func (f offerFlags) filter(backend string, maxPrice float64) vast.Filter {
+	out := vast.DefaultFilter(backend)
+	out.MaxPrice = maxPrice
+	if f.minComputeCap > 0 {
+		out.MinComputeCap = f.minComputeCap
+	}
+	out.MinCUDA = f.minCUDA
+	out.MinMemBW = f.minMemBW
+	out.MinReliability = f.minReliability
+	out.MinInetDownMbps = f.minInetDown
+	out.RequireVerified = !f.allowUnverified
+	if f.allowARM {
+		out.CPUArch = ""
+	}
+	out.AllowCMP = f.allowCMP
+	return out
+}
+
 func priceCmd() *cobra.Command {
 	var context int
 	var maxPrice float64
 	var backendOverride string
+	var flags offerFlags
 	cmd := &cobra.Command{
 		Use:   "price <model>",
 		Short: "Show the live Vast.ai price range for a model",
@@ -214,7 +291,7 @@ func priceCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			pr, est, err := rt.Price(m, context, maxPrice)
+			pr, est, err := rt.Price(m, context, flags.filter(m.Backend, maxPrice))
 			if err != nil {
 				return err
 			}
@@ -228,6 +305,7 @@ func priceCmd() *cobra.Command {
 	cmd.Flags().IntVar(&context, "context", 0, "context length for VRAM estimate")
 	cmd.Flags().Float64Var(&maxPrice, "max-price", config.DefaultMaxPrice, "max $/hr including storage")
 	cmd.Flags().StringVar(&backendOverride, "backend", "", "vllm or llamacpp")
+	addOfferFlags(cmd, &flags)
 	return cmd
 }
 
@@ -238,6 +316,7 @@ func upCmd() *cobra.Command {
 	var yes bool
 	var direct bool
 	var timeout time.Duration
+	var flags offerFlags
 	cmd := &cobra.Command{
 		Use:   "up <model>",
 		Short: "Rent a GPU, serve the model, write .env, keep the tunnel open",
@@ -246,6 +325,16 @@ func upCmd() *cobra.Command {
 			m, err := catalog.Lookup(args[0])
 			if err != nil {
 				return err
+			}
+			be := m.Backend
+			if backendOverride != "" {
+				b, err := backend.Normalize(backendOverride)
+				if err != nil {
+					return err
+				}
+				if b != "" {
+					be = b
+				}
 			}
 			rt, err := runtime()
 			if err != nil {
@@ -261,6 +350,7 @@ func upCmd() *cobra.Command {
 				Timeout:  timeout,
 				EnvPath:  ".env",
 				Hold:     !direct,
+				Filter:   flags.filter(be, maxPrice),
 			})
 		},
 	}
@@ -270,6 +360,7 @@ func upCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&yes, "yes", false, "rent without confirmation")
 	cmd.Flags().BoolVar(&direct, "direct", false, "expose a public port instead of an SSH tunnel")
 	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "give up and destroy if the endpoint is not ready")
+	addOfferFlags(cmd, &flags)
 	return cmd
 }
 

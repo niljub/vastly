@@ -171,6 +171,19 @@ func Add(m Model) error {
 	return SaveUser(user)
 }
 
+func FindExisting(repo, quant string) (Model, bool) {
+	all, err := All()
+	if err != nil {
+		return Model{}, false
+	}
+	for _, m := range all {
+		if strings.EqualFold(m.Repo, repo) && strings.EqualFold(m.Quant, quant) {
+			return m, true
+		}
+	}
+	return Model{}, false
+}
+
 func ShortName(repo string) string {
 	base := repo
 	if i := strings.LastIndex(repo, "/"); i >= 0 {
@@ -179,7 +192,27 @@ func ShortName(repo string) string {
 	base = strings.TrimSuffix(base, ".git")
 	base = strings.ToLower(base)
 	base = strings.ReplaceAll(base, "_", "-")
+	for _, suf := range []string{"-ud-gguf", "-gguf", "-instruct", "-chat"} {
+		base = strings.TrimSuffix(base, suf)
+	}
 	return base
+}
+
+func DownloadBytes(m Model) int64 {
+	if m.FileBytes > 0 {
+		return m.FileBytes
+	}
+	if m.ParamCount > 0 {
+		n := 2
+		switch strings.ToUpper(m.DType) {
+		case "F32", "FP32", "FLOAT32":
+			n = 4
+		case "F8", "FP8", "INT8":
+			n = 1
+		}
+		return m.ParamCount * int64(n)
+	}
+	return 0
 }
 
 func ConfigPathHint() string {

@@ -37,7 +37,7 @@ Ctrl-C during `up`, or `vastly down`, destroys the instance.
 | --- | --- |
 | `vastly models` | List shipped defaults and models you added |
 | `vastly models add <hf url or id> [--quant TIER] [--context N]` | Read the Hugging Face API and save a model |
-| `vastly price <model>` | Live cheapest / typical / fastest $/hr and offer count |
+| `vastly price <model>` | Live cheapest / typical / fastest $/hr, offer count, and download ETA |
 | `vastly up <model> [--context N] [--max-price X] [--backend vllm\|llamacpp] [--yes] [--direct]` | Confirm, rent, wait for `/v1/models`, write `.env` |
 | `vastly status` | Instances, cost so far, endpoint |
 | `vastly down [--all]` | Destroy and verify |
@@ -54,7 +54,8 @@ GGUF repos use the official `ghcr.io/ggml-org/llama.cpp:server-cuda` image. Safe
 ## Cost and safety
 
 - Default `--max-price` is **$1.20/hr**, including storage. Nothing is rented above that cap.
-- `up` rents the cheapest fitting offer after you confirm (or `--yes`).
+- `up` ranks fitting offers by price, download speed, and host quality, then rents the best one after you confirm (or `--yes`).
+- Default host filters: verified, amd64, reliability ≥ 0.98, compute capability ≥ 7.0 (7.5 for vLLM), CUDA ≥ 12, GPU memory bandwidth ≥ 400 GB/s, download ≥ 200 Mb/s, no CMP mining cards. Override with `--min-compute-cap`, `--min-cuda`, `--min-mem-bw`, `--min-reliability`, `--min-inet-down`, `--allow-unverified`, `--allow-arm`, `--allow-cmp`.
 - Any failure, timeout, or Ctrl-C during `up` destroys the instance. Instances are labeled `vastly-<id>` so `down --all` can find them.
 - The model server gets a random per-instance API key. By default the port stays on the remote localhost and is reached through an SSH tunnel. `--direct` opens a public port; use it only if you accept that exposure.
 - vastly never writes client config files. Connectors pass environment variables only.

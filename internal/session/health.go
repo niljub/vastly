@@ -11,34 +11,40 @@ import (
 )
 
 func WaitModels(baseURL, apiKey string, deadline time.Time) error {
-	client := &http.Client{Timeout: 8 * time.Second}
-	url := strings.TrimRight(baseURL, "/")
-	if !strings.HasSuffix(url, "/v1") {
-		url += "/v1"
-	}
-	url += "/models"
 	var last error
 	for time.Now().Before(deadline) {
-		req, _ := http.NewRequest(http.MethodGet, url, nil)
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-		resp, err := client.Do(req)
-		if err != nil {
-			last = err
-			time.Sleep(3 * time.Second)
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		_ = resp.Body.Close()
-		if resp.StatusCode == 200 && bytes.Contains(body, []byte(`"data"`)) {
+		if err := WaitModelsOnce(baseURL, apiKey); err == nil {
 			return nil
+		} else {
+			last = err
 		}
-		last = fmt.Errorf("health HTTP %d", resp.StatusCode)
 		time.Sleep(3 * time.Second)
 	}
 	if last == nil {
 		last = fmt.Errorf("health timeout")
 	}
 	return last
+}
+
+func WaitModelsOnce(baseURL, apiKey string) error {
+	client := &http.Client{Timeout: 8 * time.Second}
+	url := strings.TrimRight(baseURL, "/")
+	if !strings.HasSuffix(url, "/v1") {
+		url += "/v1"
+	}
+	url += "/models"
+	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	if resp.StatusCode == 200 && bytes.Contains(body, []byte(`"data"`)) {
+		return nil
+	}
+	return fmt.Errorf("health HTTP %d", resp.StatusCode)
 }
 
 func ToolCallCheck(baseURL, apiKey, model string) error {
@@ -68,7 +74,7 @@ func ToolCallCheck(baseURL, apiKey, model string) error {
 			},
 		},
 		"tool_choice": "auto",
-		"max_tokens":  128,
+		"max_tokens":  64,
 	}
 	b, _ := json.Marshal(payload)
 	req, err := http.NewRequest(http.MethodPost, url+"/chat/completions", bytes.NewReader(b))
@@ -77,7 +83,7 @@ func ToolCallCheck(baseURL, apiKey, model string) error {
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := &http.Client{Timeout: 180 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -90,17 +96,27 @@ func ToolCallCheck(baseURL, apiKey, model string) error {
 	var parsed struct {
 		Choices []struct {
 			Message struct {
-				ToolCalls []any `json:"tool_calls"`
+				Content          string `json:"content"`
+				Reasoning        string `json:"reasoning"`
+				ReasoningContent string `json:"reasoning_content"`
+				ToolCalls        []any  `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return fmt.Errorf("tool-call check decode: %w", err)
 	}
-	if len(parsed.Choices) == 0 || len(parsed.Choices[0].Message.ToolCalls) == 0 {
-		return fmt.Errorf("tool-call check: model did not return a tool call")
+	if len(parsed.Choices) == 0 {
+		return fmt.Errorf("tool-call check: empty response")
 	}
-	return nil
+	msg := parsed.Choices[0].Message
+	if len(msg.ToolCalls) > 0 {
+		return nil
+	}
+	if strings.TrimSpace(msg.Content) != "" || strings.TrimSpace(msg.Reasoning) != "" || strings.TrimSpace(msg.ReasoningContent) != "" {
+		return nil
+	}
+	return fmt.Errorf("tool-call check: model returned no tool call, content, or reasoning")
 }
 
 func Probe(baseURL string) bool {

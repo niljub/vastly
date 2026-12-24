@@ -1,20 +1,36 @@
 package vast
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
+
+func goodOffer(id int64, name string, price, dlperf, inet, bw float64, cap int) Offer {
+	return Offer{
+		ID: id, GPUName: name, GPURAM: 49152, GPUTotalRAM: 49152, GPUMemBW: bw,
+		NumGPUs: 1, DPHTotal: price, DLPerf: dlperf, DiskSpace: 120,
+		CUDAMaxGood: 12.4, ComputeCap: cap, CPUArch: "amd64", Verification: "verified",
+		Reliability2: 0.99, InetDown: inet, Rentable: true,
+	}
+}
 
 func TestFilterAndPriceRange(t *testing.T) {
 	offers := []Offer{
-		{ID: 1, GPURAM: 24576, DPHTotal: 0.40, DLPerf: 20, DiskSpace: 80},
-		{ID: 2, GPURAM: 49152, DPHTotal: 0.90, DLPerf: 50, DiskSpace: 120},
-		{ID: 3, GPURAM: 8192, DPHTotal: 0.10, DLPerf: 8, DiskSpace: 40},
-		{ID: 4, GPURAM: 49152, DPHTotal: 1.50, DLPerf: 80, DiskSpace: 120},
-		{ID: 5, GPURAM: 40960, DPHTotal: 0.70, DLPerf: 40, DiskSpace: 20},
+		goodOffer(1, "RTX 4090", 0.40, 20, 800, 1000, 890),
+		goodOffer(2, "A100", 0.90, 50, 1200, 1500, 800),
+		{ID: 3, GPUName: "RTX 3060", GPURAM: 8192, DPHTotal: 0.10, DLPerf: 8, DiskSpace: 40, ComputeCap: 860, GPUMemBW: 360, CUDAMaxGood: 12, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 500},
+		goodOffer(4, "H100", 1.50, 80, 2000, 2000, 900),
+		{ID: 5, GPUName: "L40S", GPURAM: 40960, GPUTotalRAM: 40960, DPHTotal: 0.70, DLPerf: 40, DiskSpace: 20, ComputeCap: 890, GPUMemBW: 864, CUDAMaxGood: 12.2, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900},
 	}
-	fit := FilterOffers(offers, 24000, 1.20, 32)
+	f := DefaultFilter("llamacpp")
+	f.MinVRAMMB = 24000
+	f.MaxPrice = 1.20
+	f.DiskGB = 32
+	fit := FilterOffers(offers, f)
 	if len(fit) != 2 {
 		t.Fatalf("got %d offers, want 2: %+v", len(fit), fit)
 	}
-	pr := SummarizePrices(fit)
+	pr := SummarizePrices(fit, 10_000_000_000)
 	if pr.Count != 2 {
 		t.Fatalf("count=%d", pr.Count)
 	}
@@ -27,14 +43,55 @@ func TestFilterAndPriceRange(t *testing.T) {
 	if pr.Typical != 0.90 && pr.Typical != 0.40 {
 		t.Fatalf("typical=%v", pr.Typical)
 	}
-	best, ok := Cheapest(fit)
-	if !ok || best.ID != 1 {
-		t.Fatalf("cheapest offer %+v", best)
+}
+
+func TestFilterRejectsBadHardware(t *testing.T) {
+	f := DefaultFilter("vllm")
+	f.MinVRAMMB = 16000
+	f.MaxPrice = 1.20
+	offers := []Offer{
+		goodOffer(1, "CMP 170HX", 0.12, 10, 800, 1400, 800),
+		goodOffer(2, "Tesla P40", 0.15, 8, 600, 346, 610),
+		{ID: 3, GPUName: "GB10", GPURAM: 128000, GPUTotalRAM: 128000, GPUMemBW: 273, DPHTotal: 0.40, DLPerf: 20, DiskSpace: 200, CUDAMaxGood: 12.8, ComputeCap: 1200, CPUArch: "arm64", Verification: "verified", Reliability2: 0.99, InetDown: 900},
+		goodOffer(4, "RTX 4090", 0.45, 40, 900, 1008, 890),
+	}
+	fit := FilterOffers(offers, f)
+	if len(fit) != 1 || fit[0].ID != 4 {
+		t.Fatalf("got %+v", fit)
+	}
+}
+
+func TestRankPrefersFasterHostOverSlightlyCheaperSlowOne(t *testing.T) {
+	slow := goodOffer(1, "RTX 4090", 0.40, 40, 200, 1008, 890)
+	fast := goodOffer(2, "RTX 4090", 0.48, 40, 2000, 1008, 890)
+	best, ok := BestOffer([]Offer{slow, fast}, 36_000_000_000)
+	if !ok || best.ID != 2 {
+		t.Fatalf("expected faster host, got %+v", best)
+	}
+}
+
+func TestDownloadETA(t *testing.T) {
+	// 36 GB at 800 Mb/s = 36e9 / (800e6/8) = 360 seconds
+	got := DownloadETA(36_000_000_000, 800)
+	if got < 350*time.Second || got > 370*time.Second {
+		t.Fatalf("eta=%s", got)
+	}
+	if FormatETA(got) != "6m" {
+		t.Fatalf("format=%s", FormatETA(got))
+	}
+}
+
+func TestFatalLog(t *testing.T) {
+	if FatalLog("Engine core initialization failed") == "" {
+		t.Fatal("expected fatal")
+	}
+	if FatalLog("server listening") != "" {
+		t.Fatal("false positive")
 	}
 }
 
 func TestSummarizeEmpty(t *testing.T) {
-	pr := SummarizePrices(nil)
+	pr := SummarizePrices(nil, 0)
 	if pr.Count != 0 {
 		t.Fatal(pr)
 	}

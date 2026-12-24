@@ -77,16 +77,20 @@ func ContextFor(m catalog.Model, override int) int {
 	return ctx
 }
 
-func (rt *Runtime) Price(m catalog.Model, context int, maxPrice float64) (vast.PriceRange, vram.Estimate, error) {
+func (rt *Runtime) Price(m catalog.Model, context int, f vast.Filter) (vast.PriceRange, vram.Estimate, error) {
 	ctx := ContextFor(m, context)
 	est := EstimateVRAM(m, ctx)
-	disk := launch.DiskGB(m)
-	offers, err := rt.Vast.SearchOffers(est.TotalMB, maxPrice, disk, false)
+	f.MinVRAMMB = est.TotalMB
+	f.DiskGB = launch.DiskGB(m)
+	if f.MaxPrice <= 0 {
+		f.MaxPrice = config.DefaultMaxPrice
+	}
+	offers, err := rt.Vast.SearchOffers(f, false)
 	if err != nil {
 		return vast.PriceRange{}, est, err
 	}
-	offers = vast.FilterOffers(offers, est.TotalMB, maxPrice, disk)
-	return vast.SummarizePrices(offers), est, nil
+	offers = vast.FilterOffers(offers, f)
+	return vast.SummarizePrices(offers, catalog.DownloadBytes(m)), est, nil
 }
 
 func PrintPrice(w io.Writer, m catalog.Model, est vram.Estimate, pr vast.PriceRange, maxPrice float64) {
@@ -99,9 +103,9 @@ func PrintPrice(w io.Writer, m catalog.Model, est vram.Estimate, pr vast.PriceRa
 		return
 	}
 	fmt.Fprintf(w, "offers:    %d\n", pr.Count)
-	fmt.Fprintf(w, "cheapest:  $%.3f/hr\n", pr.Cheapest)
-	fmt.Fprintf(w, "typical:   $%.3f/hr\n", pr.Typical)
-	fmt.Fprintf(w, "fastest:   $%.3f/hr\n", pr.Fastest)
+	fmt.Fprintf(w, "cheapest:  $%.3f/hr  ready ~%s\n", pr.Cheapest, vast.FormatETA(pr.CheapestETA))
+	fmt.Fprintf(w, "typical:   $%.3f/hr  ready ~%s\n", pr.Typical, vast.FormatETA(pr.TypicalETA))
+	fmt.Fprintf(w, "fastest:   $%.3f/hr  ready ~%s\n", pr.Fastest, vast.FormatETA(pr.FastestETA))
 }
 
 type UpOptions struct {
@@ -114,6 +118,7 @@ type UpOptions struct {
 	Timeout  time.Duration
 	EnvPath  string
 	Hold     bool
+	Filter   vast.Filter
 }
 
 func (rt *Runtime) Up(opt UpOptions) error {
@@ -140,7 +145,11 @@ func (rt *Runtime) Up(opt UpOptions) error {
 		opt.EnvPath = ".env"
 	}
 
-	pr, est, err := rt.Price(m, opt.Context, opt.MaxPrice)
+	f := opt.Filter
+	if f.MaxPrice <= 0 {
+		f.MaxPrice = opt.MaxPrice
+	}
+	pr, est, err := rt.Price(m, opt.Context, f)
 	if err != nil {
 		return err
 	}
@@ -148,8 +157,12 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	if pr.Count == 0 {
 		return fmt.Errorf("no live offers fit this model under $%.2f/hr", opt.MaxPrice)
 	}
-	offer := pr.CheapestOffer
+	offer := pr.ChosenOffer
+	if offer.ID == 0 {
+		offer = pr.CheapestOffer
+	}
 	fmt.Fprintf(rt.out(), "renting:   offer %d  %dx %s  $%.3f/hr\n", offer.ID, max(offer.NumGPUs, 1), offer.GPUName, offer.DPHTotal)
+	fmt.Fprintf(rt.out(), "host:      inet_down=%.0f Mb/s  gpu_mem_bw=%.0f GB/s  compute_cap=%.1f\n", offer.InetDown, offer.GPUMemBW, float64(offer.ComputeCap)/100)
 	if !opt.Yes {
 		fmt.Fprintf(rt.out(), "rent this GPU? [y/N] ")
 		line, _ := bufio.NewReader(rt.in()).ReadString('\n')
@@ -207,7 +220,11 @@ func (rt *Runtime) Up(opt UpOptions) error {
 		destroyed = true
 		fmt.Fprintf(rt.err(), "destroying instance %d (%s)\n", id, reason)
 		if err := rt.Vast.DestroyInstance(id); err != nil {
-			fmt.Fprintf(rt.err(), "warning: destroy failed: %v\n", err)
+			if vast.IsGone(err) {
+				fmt.Fprintf(rt.err(), "instance %d already gone\n", id)
+			} else {
+				fmt.Fprintf(rt.err(), "warning: destroy failed: %v\n", err)
+			}
 			return
 		}
 		_ = rt.verifyGone(id)
@@ -233,6 +250,10 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	if err != nil {
 		destroy("failed to start")
 		return err
+	}
+	if fatal := rt.fatalFromInstance(inst); fatal != "" {
+		destroy("fatal container error")
+		return fmt.Errorf("instance failed: %s", fatal)
 	}
 
 	remotePort := backend.Port(m.Backend)
@@ -281,7 +302,7 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	}
 
 	fmt.Fprintf(rt.out(), "waiting for /v1/models ...\n")
-	if err := WaitModels(baseURL, apiKey, deadline); err != nil {
+	if err := rt.waitHealthy(id, baseURL, apiKey, deadline); err != nil {
 		destroy("health check failed")
 		return err
 	}
@@ -350,12 +371,62 @@ func servedName(m catalog.Model) string {
 	return m.Repo
 }
 
+func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.Time) error {
+	clientWait := 3 * time.Second
+	var last error
+	for time.Now().Before(deadline) {
+		if inst, err := rt.Vast.GetInstance(id); err == nil {
+			if fatal := rt.fatalFromInstance(inst); fatal != "" {
+				return fmt.Errorf("instance failed: %s", fatal)
+			}
+			st := strings.ToLower(inst.ActualStatus)
+			if st == "exited" || st == "unknown" || st == "offline" {
+				return fmt.Errorf("instance entered status %s", inst.ActualStatus)
+			}
+		}
+		if err := probeModels(baseURL, apiKey); err == nil {
+			return nil
+		} else {
+			last = err
+		}
+		time.Sleep(clientWait)
+	}
+	if last == nil {
+		last = fmt.Errorf("health timeout")
+	}
+	return last
+}
+
+func (rt *Runtime) fatalFromInstance(inst *vast.Instance) string {
+	if inst == nil {
+		return ""
+	}
+	if hit := vast.FatalLog(inst.StatusMsg); hit != "" {
+		return hit + ": " + strings.TrimSpace(inst.StatusMsg)
+	}
+	logs, err := rt.Vast.FetchLogs(inst.ID)
+	if err != nil || logs == "" {
+		return ""
+	}
+	if hit := vast.FatalLog(logs); hit != "" {
+		return hit
+	}
+	return ""
+}
+
+func probeModels(baseURL, apiKey string) error {
+	return WaitModelsOnce(baseURL, apiKey)
+}
+
 func (rt *Runtime) waitRunning(id int64, deadline time.Time) (*vast.Instance, error) {
 	for time.Now().Before(deadline) {
 		inst, err := rt.Vast.GetInstance(id)
 		if err != nil {
 			time.Sleep(5 * time.Second)
 			continue
+		}
+		if fatal := rt.fatalFromInstance(inst); fatal != "" {
+			return nil, fmt.Errorf("instance failed: %s", fatal)
 		}
 		st := strings.ToLower(inst.ActualStatus)
 		switch st {
@@ -464,7 +535,11 @@ func (rt *Runtime) Down(all bool) error {
 	for _, id := range ids {
 		fmt.Fprintf(rt.out(), "destroying %d\n", id)
 		if err := rt.Vast.DestroyInstance(id); err != nil {
-			return err
+			if vast.IsGone(err) {
+				fmt.Fprintf(rt.out(), "instance %d already gone\n", id)
+			} else {
+				return err
+			}
 		}
 		if err := rt.verifyGone(id); err != nil {
 			return err

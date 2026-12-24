@@ -31,6 +31,7 @@ type Offer struct {
 	GPUName      string  `json:"gpu_name"`
 	GPURAM       float64 `json:"gpu_ram"`
 	GPUTotalRAM  float64 `json:"gpu_total_ram"`
+	GPUMemBW     float64 `json:"gpu_mem_bw"`
 	NumGPUs      int     `json:"num_gpus"`
 	DPHTotal     float64 `json:"dph_total"`
 	DLPerf       float64 `json:"dlperf"`
@@ -39,6 +40,10 @@ type Offer struct {
 	Rentable     bool    `json:"rentable"`
 	DiskSpace    float64 `json:"disk_space"`
 	CUDAMaxGood  float64 `json:"cuda_max_good"`
+	ComputeCap   int     `json:"compute_cap"`
+	CPUArch      string  `json:"cpu_arch"`
+	Verification string  `json:"verification"`
+	InetDown     float64 `json:"inet_down"`
 	DirectPorts  int     `json:"direct_port_count"`
 }
 
@@ -86,18 +91,39 @@ type sshKeyList struct {
 	} `json:"ssh_keys"`
 }
 
-func (c *Client) SearchOffers(minVRAMMB int, maxPrice float64, diskGB int, needDirectPort bool) ([]Offer, error) {
+func (c *Client) SearchOffers(f Filter, needDirectPort bool) ([]Offer, error) {
 	body := map[string]any{
-		"limit":     64,
+		"limit":     128,
 		"type":      "ondemand",
 		"rentable":  map[string]any{"eq": true},
 		"rented":    map[string]any{"eq": false},
-		"gpu_ram":   map[string]any{"gte": minVRAMMB},
-		"dph_total": map[string]any{"lte": maxPrice},
+		"gpu_ram":   map[string]any{"gte": f.MinVRAMMB},
+		"dph_total": map[string]any{"lte": f.MaxPrice},
 		"order":     [][]string{{"dph_total", "asc"}},
 	}
-	if diskGB > 0 {
-		body["disk_space"] = map[string]any{"gte": diskGB}
+	if f.DiskGB > 0 {
+		body["disk_space"] = map[string]any{"gte": f.DiskGB}
+	}
+	if f.MinComputeCap > 0 {
+		body["compute_cap"] = map[string]any{"gte": f.MinComputeCap}
+	}
+	if f.MinCUDA > 0 {
+		body["cuda_max_good"] = map[string]any{"gte": f.MinCUDA}
+	}
+	if f.MinMemBW > 0 {
+		body["gpu_mem_bw"] = map[string]any{"gte": f.MinMemBW}
+	}
+	if f.MinReliability > 0 {
+		body["reliability"] = map[string]any{"gte": f.MinReliability}
+	}
+	if f.MinInetDownMbps > 0 {
+		body["inet_down"] = map[string]any{"gte": f.MinInetDownMbps}
+	}
+	if f.RequireVerified {
+		body["verified"] = map[string]any{"eq": true}
+	}
+	if f.CPUArch != "" {
+		body["cpu_arch"] = map[string]any{"eq": f.CPUArch}
 	}
 	if needDirectPort {
 		body["direct_port_count"] = map[string]any{"gte": 1}
@@ -107,81 +133,6 @@ func (c *Client) SearchOffers(minVRAMMB int, maxPrice float64, diskGB int, needD
 		return nil, err
 	}
 	return resp.Offers, nil
-}
-
-func FilterOffers(offers []Offer, minVRAMMB int, maxPrice float64, diskGB int) []Offer {
-	out := make([]Offer, 0, len(offers))
-	for _, o := range offers {
-		if o.VRAMMB() > 0 && o.VRAMMB() < float64(minVRAMMB) {
-			continue
-		}
-		if o.DPHTotal <= 0 || o.DPHTotal > maxPrice {
-			continue
-		}
-		if diskGB > 0 && o.DiskSpace > 0 && o.DiskSpace < float64(diskGB) {
-			continue
-		}
-		out = append(out, o)
-	}
-	return out
-}
-
-type PriceRange struct {
-	Count         int
-	Cheapest      float64
-	Typical       float64
-	Fastest       float64
-	CheapestOffer Offer
-}
-
-func SummarizePrices(offers []Offer) PriceRange {
-	if len(offers) == 0 {
-		return PriceRange{}
-	}
-	prices := make([]float64, len(offers))
-	cheapest := offers[0]
-	fastest := offers[0]
-	for i, o := range offers {
-		prices[i] = o.DPHTotal
-		if o.DPHTotal < cheapest.DPHTotal {
-			cheapest = o
-		}
-		if o.DLPerf > fastest.DLPerf || (o.DLPerf == fastest.DLPerf && o.DPHTotal < fastest.DPHTotal) {
-			fastest = o
-		}
-	}
-	sortFloats(prices)
-	typical := prices[len(prices)/2]
-	return PriceRange{
-		Count:         len(offers),
-		Cheapest:      cheapest.DPHTotal,
-		Typical:       typical,
-		Fastest:       fastest.DPHTotal,
-		CheapestOffer: cheapest,
-	}
-}
-
-func sortFloats(a []float64) {
-	for i := 0; i < len(a); i++ {
-		for j := i + 1; j < len(a); j++ {
-			if a[j] < a[i] {
-				a[i], a[j] = a[j], a[i]
-			}
-		}
-	}
-}
-
-func Cheapest(offers []Offer) (Offer, bool) {
-	if len(offers) == 0 {
-		return Offer{}, false
-	}
-	best := offers[0]
-	for _, o := range offers[1:] {
-		if o.DPHTotal < best.DPHTotal {
-			best = o
-		}
-	}
-	return best, true
 }
 
 type CreateRequest struct {
@@ -264,6 +215,9 @@ func (c *Client) ListInstances() ([]Instance, error) {
 func (c *Client) DestroyInstance(id int64) error {
 	raw, err := c.do(http.MethodDelete, fmt.Sprintf("/api/v0/instances/%d/", id), nil)
 	if err != nil {
+		if IsGone(err) {
+			return nil
+		}
 		return err
 	}
 	var resp struct {
@@ -276,6 +230,57 @@ func (c *Client) DestroyInstance(id int64) error {
 		return nil
 	}
 	return nil
+}
+
+func IsGone(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "http 404") || strings.Contains(s, "not found") || strings.Contains(s, "not_found")
+}
+
+func (c *Client) FetchLogs(id int64) (string, error) {
+	var resp struct {
+		Success   bool   `json:"success"`
+		ResultURL string `json:"result_url"`
+		Msg       string `json:"msg"`
+	}
+	if err := c.doJSON(http.MethodPut, fmt.Sprintf("/api/v0/instances/request_logs/%d/", id), map[string]string{"tail": "200"}, &resp); err != nil {
+		return "", err
+	}
+	if resp.ResultURL == "" {
+		return "", fmt.Errorf("vast logs: empty result url")
+	}
+	var last error
+	for i := 0; i < 8; i++ {
+		req, err := http.NewRequest(http.MethodGet, resp.ResultURL, nil)
+		if err != nil {
+			return "", err
+		}
+		httpResp, err := c.HTTPClient.Do(req)
+		if err != nil {
+			last = err
+			time.Sleep(300 * time.Millisecond)
+			continue
+		}
+		body, err := io.ReadAll(io.LimitReader(httpResp.Body, 2<<20))
+		_ = httpResp.Body.Close()
+		if err != nil {
+			last = err
+			time.Sleep(300 * time.Millisecond)
+			continue
+		}
+		if httpResp.StatusCode == 200 {
+			return string(body), nil
+		}
+		last = fmt.Errorf("vast logs HTTP %d", httpResp.StatusCode)
+		time.Sleep(300 * time.Millisecond)
+	}
+	if last == nil {
+		last = fmt.Errorf("vast logs timeout")
+	}
+	return "", last
 }
 
 func (c *Client) ListSSHKeys() ([]string, error) {

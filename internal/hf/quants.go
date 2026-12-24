@@ -69,6 +69,15 @@ func makeTier(name string, files []TreeEntry) QuantTier {
 	return QuantTier{Name: name, Files: files, Bytes: n}
 }
 
+func DefaultTier(tiers []QuantTier) (QuantTier, bool) {
+	for _, want := range []string{"UD-Q4_K_XL", "Q4_K_M", "UD-Q4_K_M"} {
+		if t, ok := FindTier(tiers, want); ok {
+			return t, true
+		}
+	}
+	return QuantTier{}, false
+}
+
 func FindTier(tiers []QuantTier, name string) (QuantTier, bool) {
 	want := strings.ToLower(strings.TrimSpace(name))
 	for _, t := range tiers {

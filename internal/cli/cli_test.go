@@ -36,8 +36,8 @@ func TestPriceDryRunWithMocks(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(vast.SearchResponse{Offers: []vast.Offer{
-			{ID: 1, GPUName: "L40S", GPURAM: 49152, GPUTotalRAM: 49152, NumGPUs: 1, DPHTotal: 0.55, DLPerf: 35, DiskSpace: 200},
-			{ID: 2, GPUName: "A100", GPURAM: 81920, GPUTotalRAM: 81920, NumGPUs: 1, DPHTotal: 0.95, DLPerf: 80, DiskSpace: 200},
+			{ID: 1, GPUName: "L40S", GPURAM: 49152, GPUTotalRAM: 49152, GPUMemBW: 864, NumGPUs: 1, DPHTotal: 0.55, DLPerf: 35, DiskSpace: 200, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 800},
+			{ID: 2, GPUName: "A100", GPURAM: 81920, GPUTotalRAM: 81920, GPUMemBW: 1555, NumGPUs: 1, DPHTotal: 0.95, DLPerf: 80, DiskSpace: 200, CUDAMaxGood: 12.4, ComputeCap: 800, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 1500},
 		}})
 	})
 	srv := httptest.NewServer(mux)
@@ -54,7 +54,7 @@ func TestPriceDryRunWithMocks(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("price exit %d: %s", code, out)
 	}
-	if !bytes.Contains(out, []byte("cheapest:")) || !bytes.Contains(out, []byte("offers:")) {
+	if !bytes.Contains(out, []byte("cheapest:")) || !bytes.Contains(out, []byte("offers:")) || !bytes.Contains(out, []byte("ready ~")) {
 		t.Fatalf("unexpected output: %s", out)
 	}
 }
@@ -97,5 +97,52 @@ func TestModelsAddSafetensorsMockHF(t *testing.T) {
 	}
 	if code := Run([]string{"models"}, "test"); code != 0 {
 		t.Fatal("models after add")
+	}
+}
+
+func TestModelsAddNonTTYQuantAndDuplicate(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	t.Setenv("VASTLY_NONINTERACTIVE", "1")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/models/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"SC117/Qwen4-35B-A3B-abliterated-UD-GGUF","library_name":"gguf","tags":["gguf"],"gguf":{"architecture":"qwen4exp"},"siblings":[{"rfilename":"UD-Q4_K_XL/a-00001-of-00002.gguf"}]}`))
+	})
+	mux.HandleFunc("/api/models/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/tree/main", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[
+			{"type":"file","path":"UD-Q4_K_XL/a-00001-of-00002.gguf","size":10},
+			{"type":"file","path":"UD-Q5_K_XL/a-00001-of-00002.gguf","size":20}
+		]`))
+	})
+	mux.HandleFunc("/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/main/UD-Q4_K_XL/a-00001-of-00002.gguf", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	t.Setenv("VASTLY_HF_URL", srv.URL)
+
+	if code := Run([]string{"models", "add", "https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"}, "test"); code == 0 {
+		t.Fatal("expected duplicate shipped model to fail")
+	}
+
+	mux2 := http.NewServeMux()
+	mux2.HandleFunc("/api/models/org/Demo-GGUF", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"org/Demo-GGUF","library_name":"gguf","tags":["gguf"],"siblings":[{"rfilename":"Q4_K_M/m.gguf"},{"rfilename":"Q5_K_M/m.gguf"}]}`))
+	})
+	mux2.HandleFunc("/api/models/org/Demo-GGUF/tree/main", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[
+			{"type":"file","path":"Q4_K_M/m.gguf","size":1000},
+			{"type":"file","path":"Q5_K_M/m.gguf","size":2000}
+		]`))
+	})
+	mux2.HandleFunc("/org/Demo-GGUF/resolve/main/Q4_K_M/m.gguf", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	srv2 := httptest.NewServer(mux2)
+	defer srv2.Close()
+	t.Setenv("VASTLY_HF_URL", srv2.URL)
+	if code := Run([]string{"models", "add", "org/Demo-GGUF"}, "test"); code != 0 {
+		t.Fatalf("non-tty add should pick default quant, exit %d", code)
 	}
 }
