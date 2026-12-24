@@ -20,6 +20,7 @@ import (
 	"github.com/niljub/vastly/internal/sshx"
 	"github.com/niljub/vastly/internal/vast"
 	"github.com/niljub/vastly/internal/vram"
+	"golang.org/x/crypto/ssh"
 )
 
 type Runtime struct {
@@ -81,7 +82,9 @@ func (rt *Runtime) Price(m catalog.Model, context int, f vast.Filter) (vast.Pric
 	ctx := ContextFor(m, context)
 	est := EstimateVRAM(m, ctx)
 	f.MinVRAMMB = est.TotalMB
-	f.DiskGB = launch.DiskGB(m)
+	if f.DiskGB <= 0 {
+		f.DiskGB = launch.DiskGB(m)
+	}
 	if f.MaxPrice <= 0 {
 		f.MaxPrice = config.DefaultMaxPrice
 	}
@@ -93,10 +96,11 @@ func (rt *Runtime) Price(m catalog.Model, context int, f vast.Filter) (vast.Pric
 	return vast.SummarizePrices(offers, catalog.DownloadBytes(m)), est, nil
 }
 
-func PrintPrice(w io.Writer, m catalog.Model, est vram.Estimate, pr vast.PriceRange, maxPrice float64) {
+func PrintPrice(w io.Writer, m catalog.Model, est vram.Estimate, pr vast.PriceRange, maxPrice float64, diskGB int) {
 	fmt.Fprintf(w, "model:     %s (%s)\n", m.Name, m.Repo)
 	fmt.Fprintf(w, "backend:   %s\n", m.Backend)
 	fmt.Fprintf(w, "vram est:  %d MB (%s weights + %s kv)\n", est.TotalMB, vram.FormatGB(est.WeightBytes), vram.FormatGB(est.KVBytes))
+	fmt.Fprintf(w, "disk:      %d GB\n", diskGB)
 	fmt.Fprintf(w, "max price: $%.2f/hr\n", maxPrice)
 	if pr.Count == 0 {
 		fmt.Fprintf(w, "offers:    0 matching live offers\n")
@@ -119,6 +123,7 @@ type UpOptions struct {
 	EnvPath  string
 	Hold     bool
 	Filter   vast.Filter
+	DiskGB   int
 }
 
 func (rt *Runtime) Up(opt UpOptions) error {
@@ -149,11 +154,13 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	if f.MaxPrice <= 0 {
 		f.MaxPrice = opt.MaxPrice
 	}
+	diskGB := launch.ResolveDiskGB(m, opt.DiskGB)
+	f.DiskGB = diskGB
 	pr, est, err := rt.Price(m, opt.Context, f)
 	if err != nil {
 		return err
 	}
-	PrintPrice(rt.out(), m, est, pr, opt.MaxPrice)
+	PrintPrice(rt.out(), m, est, pr, opt.MaxPrice, diskGB)
 	if pr.Count == 0 {
 		return fmt.Errorf("no live offers fit this model under $%.2f/hr", opt.MaxPrice)
 	}
@@ -199,7 +206,7 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	req := vast.CreateRequest{
 		Image:         backend.Image(m.Backend),
 		Label:         label,
-		Disk:          launch.DiskGB(m),
+		Disk:          diskGB,
 		Runtype:       "ssh_direct",
 		Onstart:       launch.Onstart(m, ctx, apiKey, config.HFToken(), opt.Direct),
 		Env:           launch.Env(m, apiKey, config.HFToken(), opt.Direct),
@@ -253,7 +260,7 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	}
 	if fatal := rt.fatalFromInstance(inst); fatal != "" {
 		destroy("fatal container error")
-		return fmt.Errorf("instance failed: %s", fatal)
+		return fatalInstanceError(fatal)
 	}
 
 	remotePort := backend.Port(m.Backend)
@@ -302,7 +309,11 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	}
 
 	fmt.Fprintf(rt.out(), "waiting for /v1/models ...\n")
-	if err := rt.waitHealthy(id, baseURL, apiKey, deadline); err != nil {
+	var sshForProgress *ssh.Client
+	if tunnel != nil {
+		sshForProgress = tunnel.Client()
+	}
+	if err := rt.waitHealthy(id, baseURL, apiKey, deadline, m, sshForProgress); err != nil {
 		destroy("health check failed")
 		return err
 	}
@@ -371,23 +382,64 @@ func servedName(m catalog.Model) string {
 	return m.Repo
 }
 
-func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.Time) error {
+func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.Time, m catalog.Model, client *ssh.Client) error {
 	clientWait := 3 * time.Second
 	var last error
+	prog := newProgressPrinter(rt.out())
+	defer prog.done()
+	total := catalog.DownloadBytes(m)
+	var prevBytes int64
+	var prevAt time.Time
+	duFailed := false
+	loading := false
 	for time.Now().Before(deadline) {
 		if inst, err := rt.Vast.GetInstance(id); err == nil {
 			if fatal := rt.fatalFromInstance(inst); fatal != "" {
-				return fmt.Errorf("instance failed: %s", fatal)
+				return fatalInstanceError(fatal)
 			}
 			st := strings.ToLower(inst.ActualStatus)
 			if st == "exited" || st == "unknown" || st == "offline" {
 				return fmt.Errorf("instance entered status %s", inst.ActualStatus)
 			}
+			if st != "running" {
+				prog.line(pullPhase(inst.ActualStatus, inst.StatusMsg), false)
+			}
 		}
 		if err := probeModels(baseURL, apiKey); err == nil {
+			prog.line("ready", true)
 			return nil
 		} else {
 			last = err
+		}
+		if client != nil && !duFailed && total > 0 {
+			n, err := measureDownload(client)
+			if err != nil {
+				duFailed = true
+				prog.line("download progress unavailable; waiting for /v1/models", true)
+			} else {
+				now := time.Now()
+				speed := 0.0
+				if !prevAt.IsZero() && n >= prevBytes {
+					dt := now.Sub(prevAt).Seconds()
+					if dt > 0 {
+						speed = float64(n-prevBytes) / dt
+					}
+				}
+				prevBytes, prevAt = n, now
+				if n+50_000_000 >= total { // within 50 MB of the catalog size
+					loading = true
+					prog.line("loading into GPU", false)
+				} else {
+					var eta time.Duration
+					if speed > 0 {
+						remain := float64(total-n) / speed
+						eta = time.Duration(remain * float64(time.Second))
+					}
+					prog.line(FormatProgress("download", n, total, speed, eta), false)
+				}
+			}
+		} else if loading || client == nil || duFailed {
+			prog.line("loading into GPU", false)
 		}
 		time.Sleep(clientWait)
 	}
@@ -395,6 +447,13 @@ func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.T
 		last = fmt.Errorf("health timeout")
 	}
 	return last
+}
+
+func fatalInstanceError(fatal string) error {
+	if vast.IsNoSpace(fatal) {
+		return fmt.Errorf("instance failed: %s; retry with a larger --disk", fatal)
+	}
+	return fmt.Errorf("instance failed: %s", fatal)
 }
 
 func (rt *Runtime) fatalFromInstance(inst *vast.Instance) string {
@@ -409,6 +468,9 @@ func (rt *Runtime) fatalFromInstance(inst *vast.Instance) string {
 		return ""
 	}
 	if hit := vast.FatalLog(logs); hit != "" {
+		if vast.IsNoSpace(logs) {
+			return "no space left on device"
+		}
 		return hit
 	}
 	return ""
@@ -419,6 +481,8 @@ func probeModels(baseURL, apiKey string) error {
 }
 
 func (rt *Runtime) waitRunning(id int64, deadline time.Time) (*vast.Instance, error) {
+	prog := newProgressPrinter(rt.out())
+	defer prog.done()
 	for time.Now().Before(deadline) {
 		inst, err := rt.Vast.GetInstance(id)
 		if err != nil {
@@ -426,15 +490,17 @@ func (rt *Runtime) waitRunning(id int64, deadline time.Time) (*vast.Instance, er
 			continue
 		}
 		if fatal := rt.fatalFromInstance(inst); fatal != "" {
-			return nil, fmt.Errorf("instance failed: %s", fatal)
+			return nil, fatalInstanceError(fatal)
 		}
 		st := strings.ToLower(inst.ActualStatus)
 		switch st {
 		case "running":
+			prog.line("image: running", true)
 			return inst, nil
 		case "exited", "unknown", "offline":
 			return nil, fmt.Errorf("instance entered status %s", inst.ActualStatus)
 		}
+		prog.line(pullPhase(inst.ActualStatus, inst.StatusMsg), false)
 		time.Sleep(5 * time.Second)
 	}
 	return nil, fmt.Errorf("timed out waiting for instance %d", id)

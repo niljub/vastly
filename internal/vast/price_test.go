@@ -88,6 +88,12 @@ func TestFatalLog(t *testing.T) {
 	if FatalLog("server listening") != "" {
 		t.Fatal("false positive")
 	}
+	if !IsNoSpace("OSError: [Errno 28] No space left on device") {
+		t.Fatal("expected ENOSPC")
+	}
+	if FatalLog("write failed: No space left on device") == "" {
+		t.Fatal("ENOSPC should be fatal")
+	}
 }
 
 func TestSummarizeEmpty(t *testing.T) {

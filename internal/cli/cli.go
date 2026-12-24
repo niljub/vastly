@@ -14,6 +14,7 @@ import (
 	"github.com/niljub/vastly/internal/config"
 	"github.com/niljub/vastly/internal/envfile"
 	"github.com/niljub/vastly/internal/hf"
+	"github.com/niljub/vastly/internal/launch"
 	"github.com/niljub/vastly/internal/session"
 	"github.com/niljub/vastly/internal/vast"
 	"github.com/niljub/vastly/internal/vram"
@@ -269,6 +270,7 @@ func priceCmd() *cobra.Command {
 	var maxPrice float64
 	var backendOverride string
 	var flags offerFlags
+	var disk int
 	cmd := &cobra.Command{
 		Use:   "price <model>",
 		Short: "Show the live Vast.ai price range for a model",
@@ -291,11 +293,13 @@ func priceCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			pr, est, err := rt.Price(m, context, flags.filter(m.Backend, maxPrice))
+			f := flags.filter(m.Backend, maxPrice)
+			f.DiskGB = launch.ResolveDiskGB(m, disk)
+			pr, est, err := rt.Price(m, context, f)
 			if err != nil {
 				return err
 			}
-			session.PrintPrice(os.Stdout, m, est, pr, maxPrice)
+			session.PrintPrice(os.Stdout, m, est, pr, maxPrice, f.DiskGB)
 			if pr.Count == 0 {
 				return fmt.Errorf("no live offers fit this model under $%.2f/hr", maxPrice)
 			}
@@ -305,6 +309,7 @@ func priceCmd() *cobra.Command {
 	cmd.Flags().IntVar(&context, "context", 0, "context length for VRAM estimate")
 	cmd.Flags().Float64Var(&maxPrice, "max-price", config.DefaultMaxPrice, "max $/hr including storage")
 	cmd.Flags().StringVar(&backendOverride, "backend", "", "vllm or llamacpp")
+	cmd.Flags().IntVar(&disk, "disk", 0, "requested disk size in GB (0 = automatic)")
 	addOfferFlags(cmd, &flags)
 	return cmd
 }
@@ -317,6 +322,7 @@ func upCmd() *cobra.Command {
 	var direct bool
 	var timeout time.Duration
 	var flags offerFlags
+	var disk int
 	cmd := &cobra.Command{
 		Use:   "up <model>",
 		Short: "Rent a GPU, serve the model, write .env, keep the tunnel open",
@@ -351,6 +357,7 @@ func upCmd() *cobra.Command {
 				EnvPath:  ".env",
 				Hold:     !direct,
 				Filter:   flags.filter(be, maxPrice),
+				DiskGB:   disk,
 			})
 		},
 	}
@@ -360,6 +367,7 @@ func upCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&yes, "yes", false, "rent without confirmation")
 	cmd.Flags().BoolVar(&direct, "direct", false, "expose a public port instead of an SSH tunnel")
 	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "give up and destroy if the endpoint is not ready")
+	cmd.Flags().IntVar(&disk, "disk", 0, "requested disk size in GB (0 = automatic)")
 	addOfferFlags(cmd, &flags)
 	return cmd
 }

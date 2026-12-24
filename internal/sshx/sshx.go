@@ -128,6 +128,41 @@ func StartTunnel(client *ssh.Client, localPort, remotePort int) (*Tunnel, error)
 	return t, nil
 }
 
+func (t *Tunnel) Client() *ssh.Client {
+	if t == nil {
+		return nil
+	}
+	return t.client
+}
+
+func Run(client *ssh.Client, cmd string, timeout time.Duration) (string, error) {
+	if client == nil {
+		return "", fmt.Errorf("ssh client is nil")
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = session.Close() }()
+	done := make(chan struct{})
+	var out []byte
+	var runErr error
+	go func() {
+		out, runErr = session.CombinedOutput(cmd)
+		close(done)
+	}()
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	select {
+	case <-done:
+		return string(out), runErr
+	case <-time.After(timeout):
+		_ = session.Close()
+		return "", fmt.Errorf("ssh command timeout")
+	}
+}
+
 func (t *Tunnel) Close() error {
 	select {
 	case <-t.closed:

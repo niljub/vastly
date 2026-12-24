@@ -219,6 +219,16 @@ var fatalNeedles = []string{
 	"illegal memory access",
 	"failed to load model",
 	"unknown model architecture",
+	"no space left on device",
+	"enospc",
+	"disk quota exceeded",
+}
+
+func IsNoSpace(text string) bool {
+	low := strings.ToLower(text)
+	return strings.Contains(low, "no space left on device") ||
+		strings.Contains(low, "enospc") ||
+		strings.Contains(low, "disk quota exceeded")
 }
 
 func FatalLog(text string) string {

@@ -8,21 +8,31 @@ import (
 	"github.com/niljub/vastly/internal/catalog"
 )
 
+const (
+	llamaHeadroomGB = 20
+	vllmHeadroomGB  = 40
+	minDiskGB       = 32
+)
+
 func DiskGB(m catalog.Model) int {
-	var bytes int64
-	if m.FileBytes > 0 {
-		bytes = m.FileBytes
-	} else if m.ParamCount > 0 {
-		bytes = m.ParamCount * 2
+	bytes := catalog.DownloadBytes(m)
+	gb := int((bytes + 999_999_999) / 1_000_000_000)
+	headroom := llamaHeadroomGB
+	if m.Backend == backend.VLLM {
+		headroom = vllmHeadroomGB
 	}
-	gb := int(bytes/(1000*1000*1000)) + 24
-	if gb < 32 {
-		gb = 32
-	}
-	if gb < 80 && m.Backend == backend.VLLM && m.ParamCount > 20_000_000_000 {
-		gb = 80
+	gb += headroom
+	if gb < minDiskGB {
+		gb = minDiskGB
 	}
 	return gb
+}
+
+func ResolveDiskGB(m catalog.Model, override int) int {
+	if override > 0 {
+		return override
+	}
+	return DiskGB(m)
 }
 
 func Onstart(m catalog.Model, context int, apiKey, hfToken string, bindAll bool) string {
