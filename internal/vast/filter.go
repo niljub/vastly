@@ -9,32 +9,30 @@ import (
 
 // Filter is the hardware and host quality gate applied to live offers.
 type Filter struct {
-	MinVRAMMB        int
-	MaxPrice         float64
-	DiskGB           int
-	MinComputeCap    int     // CUDA compute capability x100, e.g. 750
-	MinCUDA          float64 // cuda_max_good
-	MinMemBW         float64 // GB/s
-	MinReliability   float64
-	MinInetDownMbps  float64
-	RequireVerified  bool
-	CPUArch          string // empty means any; default amd64
-	AllowCMP         bool
-	DatacenterOnly   bool
-	PreferDatacenter bool
-	ExcludeMachines  map[int64]bool
-	ExcludeHosts     map[int64]bool
+	MinVRAMMB       int
+	MaxPrice        float64
+	DiskGB          int
+	MinComputeCap   int     // CUDA compute capability x100, e.g. 750
+	MinCUDA         float64 // cuda_max_good
+	MinMemBW        float64 // GB/s
+	MinReliability  float64
+	MinInetDownMbps float64
+	RequireVerified bool
+	CPUArch         string // empty means any; default amd64
+	AllowCMP        bool
+	DatacenterOnly  bool
+	ExcludeMachines map[int64]bool
+	ExcludeHosts    map[int64]bool
 }
 
 func DefaultFilter(backend string) Filter {
 	f := Filter{
-		MinCUDA:          12.0,
-		MinMemBW:         400,
-		MinReliability:   0.98,
-		MinInetDownMbps:  200,
-		RequireVerified:  true,
-		CPUArch:          "amd64",
-		PreferDatacenter: true,
+		MinCUDA:         12.0,
+		MinMemBW:        400,
+		MinReliability:  0.98,
+		MinInetDownMbps: 200,
+		RequireVerified: true,
+		CPUArch:         "amd64",
 	}
 	if backend == "vllm" {
 		f.MinComputeCap = 750
@@ -102,17 +100,11 @@ func FilterOffers(offers []Offer, f Filter) []Offer {
 	return out
 }
 
-const (
-	conservativeCommunityMBps = 20.0
-	conservativeDCMBps        = 40.0
-)
+const conservativeMBps = 20.0
 
 // ConservativeETA ignores advertised inet_down, which live tests showed is unreliable.
-func ConservativeETA(modelBytes int64, datacenter bool, measuredMBps float64) time.Duration {
-	mbps := conservativeCommunityMBps
-	if datacenter {
-		mbps = conservativeDCMBps
-	}
+func ConservativeETA(modelBytes int64, measuredMBps float64) time.Duration {
+	mbps := conservativeMBps
 	if measuredMBps > 0 {
 		mbps = measuredMBps
 	}
@@ -128,7 +120,7 @@ func ConservativeETA(modelBytes int64, datacenter bool, measuredMBps float64) ti
 
 // DownloadETA is kept for tests of the old advertised-speed math, but price/up use ConservativeETA.
 func DownloadETA(modelBytes int64, inetDownMbps float64) time.Duration {
-	return ConservativeETA(modelBytes, false, 0)
+	return ConservativeETA(modelBytes, 0)
 }
 
 func FormatETA(d time.Duration) string {
@@ -147,7 +139,7 @@ func FormatETA(d time.Duration) string {
 
 // RankScore mixes price and host quality. Lower is better. Advertised inet_down is ignored.
 func RankScore(o Offer, modelBytes int64, measuredMBps float64) float64 {
-	etaMin := ConservativeETA(modelBytes, o.IsDatacenter(), measuredMBps).Minutes()
+	etaMin := ConservativeETA(modelBytes, measuredMBps).Minutes()
 	rel := o.ReliabilityScore()
 	if rel <= 0 {
 		rel = 0.9
@@ -160,9 +152,8 @@ func RankScore(o Offer, modelBytes int64, measuredMBps float64) float64 {
 }
 
 type RankOpts struct {
-	ModelBytes       int64
-	PreferDatacenter bool
-	MeasuredMBps     map[int64]float64 // keyed by machine_id, then host_id fallback
+	ModelBytes   int64
+	MeasuredMBps map[int64]float64 // keyed by machine_id, then host_id fallback
 }
 
 func measuredFor(o Offer, m map[int64]float64) float64 {
@@ -178,9 +169,6 @@ func measuredFor(o Offer, m map[int64]float64) float64 {
 func RankOffers(offers []Offer, opt RankOpts) []Offer {
 	out := append([]Offer{}, offers...)
 	sort.SliceStable(out, func(i, j int) bool {
-		if opt.PreferDatacenter && out[i].IsDatacenter() != out[j].IsDatacenter() {
-			return out[i].IsDatacenter()
-		}
 		si := RankScore(out[i], opt.ModelBytes, measuredFor(out[i], opt.MeasuredMBps))
 		sj := RankScore(out[j], opt.ModelBytes, measuredFor(out[j], opt.MeasuredMBps))
 		if si == sj {
@@ -192,7 +180,7 @@ func RankOffers(offers []Offer, opt RankOpts) []Offer {
 }
 
 func BestOffer(offers []Offer, modelBytes int64) (Offer, bool) {
-	return BestOfferOpts(offers, RankOpts{ModelBytes: modelBytes, PreferDatacenter: true})
+	return BestOfferOpts(offers, RankOpts{ModelBytes: modelBytes})
 }
 
 func BestOfferOpts(offers []Offer, opt RankOpts) (Offer, bool) {
@@ -216,7 +204,7 @@ type PriceRange struct {
 }
 
 func SummarizePrices(offers []Offer, modelBytes int64) PriceRange {
-	return SummarizePricesOpts(offers, RankOpts{ModelBytes: modelBytes, PreferDatacenter: true})
+	return SummarizePricesOpts(offers, RankOpts{ModelBytes: modelBytes})
 }
 
 func SummarizePricesOpts(offers []Offer, opt RankOpts) PriceRange {
@@ -250,9 +238,9 @@ func SummarizePricesOpts(offers []Offer, opt RankOpts) PriceRange {
 		Cheapest:      cheapest.DPHTotal,
 		Typical:       typicalPrice,
 		Fastest:       fastest.DPHTotal,
-		CheapestETA:   ConservativeETA(opt.ModelBytes, cheapest.IsDatacenter(), measuredFor(cheapest, opt.MeasuredMBps)),
-		TypicalETA:    ConservativeETA(opt.ModelBytes, typical.IsDatacenter(), measuredFor(typical, opt.MeasuredMBps)),
-		FastestETA:    ConservativeETA(opt.ModelBytes, fastest.IsDatacenter(), measuredFor(fastest, opt.MeasuredMBps)),
+		CheapestETA:   ConservativeETA(opt.ModelBytes, measuredFor(cheapest, opt.MeasuredMBps)),
+		TypicalETA:    ConservativeETA(opt.ModelBytes, measuredFor(typical, opt.MeasuredMBps)),
+		FastestETA:    ConservativeETA(opt.ModelBytes, measuredFor(fastest, opt.MeasuredMBps)),
 		CheapestOffer: cheapest,
 		ChosenOffer:   chosen,
 	}

@@ -61,22 +61,18 @@ func TestFilterRejectsBadHardware(t *testing.T) {
 	}
 }
 
-func TestRankPrefersDatacenter(t *testing.T) {
+func TestDefaultRankIgnoresDatacenter(t *testing.T) {
 	community := goodOffer(1, "RTX 4090", 0.36, 40, 2000, 1008, 890)
 	dc := goodOffer(2, "RTX 4090", 0.71, 40, 200, 1008, 890)
 	dc.Datacenter = true
 	best, ok := BestOffer([]Offer{community, dc}, 36_000_000_000)
-	if !ok || best.ID != 2 {
-		t.Fatalf("expected datacenter host, got %+v", best)
-	}
-	best, ok = BestOfferOpts([]Offer{community, dc}, RankOpts{ModelBytes: 36_000_000_000, PreferDatacenter: false})
 	if !ok || best.ID != 1 {
 		t.Fatalf("expected cheaper community host, got %+v", best)
 	}
 }
 
 func TestDownloadETA(t *testing.T) {
-	got := ConservativeETA(36_000_000_000, false, 0)
+	got := ConservativeETA(36_000_000_000, 0)
 	// 36 GB at a conservative 20 MB/s is 30 minutes, not the advertised ~44s.
 	if got < 29*time.Minute || got > 31*time.Minute {
 		t.Fatalf("eta=%s", got)

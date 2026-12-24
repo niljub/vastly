@@ -102,9 +102,8 @@ func (rt *Runtime) Price(m catalog.Model, context int, f vast.Filter) (vast.Pric
 	}
 	offers = vast.FilterOffers(offers, f)
 	return vast.SummarizePricesOpts(offers, vast.RankOpts{
-		ModelBytes:       catalog.DownloadBytes(m),
-		PreferDatacenter: f.PreferDatacenter,
-		MeasuredMBps:     measured,
+		ModelBytes:   catalog.DownloadBytes(m),
+		MeasuredMBps: measured,
 	}), est, nil
 }
 

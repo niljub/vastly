@@ -238,17 +238,16 @@ func nonTTYQuantError(tiers []hf.QuantTier) string {
 }
 
 type offerFlags struct {
-	minComputeCap    int
-	minCUDA          float64
-	minMemBW         float64
-	minReliability   float64
-	minInetDown      float64
-	allowUnverified  bool
-	allowARM         bool
-	allowCMP         bool
-	datacenterOnly   bool
-	noDatacenterPref bool
-	minRealDown      float64
+	minComputeCap   int
+	minCUDA         float64
+	minMemBW        float64
+	minReliability  float64
+	minInetDown     float64
+	allowUnverified bool
+	allowARM        bool
+	allowCMP        bool
+	datacenterOnly  bool
+	minRealDown     float64
 }
 
 func addOfferFlags(cmd *cobra.Command, f *offerFlags) {
@@ -261,7 +260,6 @@ func addOfferFlags(cmd *cobra.Command, f *offerFlags) {
 	cmd.Flags().BoolVar(&f.allowARM, "allow-arm", false, "include non-amd64 hosts")
 	cmd.Flags().BoolVar(&f.allowCMP, "allow-cmp", false, "include CMP mining cards")
 	cmd.Flags().BoolVar(&f.datacenterOnly, "datacenter-only", false, "only consider datacenter hosts")
-	cmd.Flags().BoolVar(&f.noDatacenterPref, "no-datacenter-pref", false, "do not rank datacenter hosts first")
 }
 
 func (f offerFlags) filter(backend string, maxPrice float64) vast.Filter {
@@ -280,7 +278,6 @@ func (f offerFlags) filter(backend string, maxPrice float64) vast.Filter {
 	}
 	out.AllowCMP = f.allowCMP
 	out.DatacenterOnly = f.datacenterOnly
-	out.PreferDatacenter = !f.noDatacenterPref
 	return out
 }
 

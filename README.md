@@ -55,7 +55,7 @@ GGUF repos use the official `ghcr.io/ggml-org/llama.cpp:server-cuda` image. Safe
 ## Cost and safety
 
 - Default `--max-price` is **$1.20/hr**, including storage. Nothing is rented above that cap.
-- `up` ranks datacenter hosts first by default, then by price and host quality. Advertised `inet_down` is not trusted. Use `--datacenter-only` or `--no-datacenter-pref`.
+- `up` ranks offers by price and host quality. Advertised `inet_down` is not trusted. Datacenter hosts are marked `DC` in `price` output. Use `--datacenter-only` to consider only datacenter hosts.
 - During download, vastly measures real speed for about 75s. Below `--min-real-down` (default 30 MB/s) it destroys the instance and tries the next offer, up to 3 hosts. Slow hosts are remembered for 7 days in `hosts.json`.
 - Price ETAs are conservative estimates, not the advertised host bandwidth.
 - Default host filters: verified, amd64, reliability ≥ 0.98, compute capability ≥ 7.0 (7.5 for vLLM), CUDA ≥ 12, GPU memory bandwidth ≥ 400 GB/s, download ≥ 200 Mb/s, no CMP mining cards. Override with `--min-compute-cap`, `--min-cuda`, `--min-mem-bw`, `--min-reliability`, `--min-inet-down`, `--allow-unverified`, `--allow-arm`, `--allow-cmp`.
