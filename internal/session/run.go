@@ -1,0 +1,509 @@
+package session
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/niljub/vastly/internal/backend"
+	"github.com/niljub/vastly/internal/catalog"
+	"github.com/niljub/vastly/internal/config"
+	"github.com/niljub/vastly/internal/envfile"
+	"github.com/niljub/vastly/internal/launch"
+	"github.com/niljub/vastly/internal/sshx"
+	"github.com/niljub/vastly/internal/vast"
+	"github.com/niljub/vastly/internal/vram"
+)
+
+type Runtime struct {
+	Vast   *vast.Client
+	Stdout io.Writer
+	Stderr io.Writer
+	Stdin  io.Reader
+}
+
+func (rt *Runtime) out() io.Writer {
+	if rt.Stdout != nil {
+		return rt.Stdout
+	}
+	return os.Stdout
+}
+
+func (rt *Runtime) err() io.Writer {
+	if rt.Stderr != nil {
+		return rt.Stderr
+	}
+	return os.Stderr
+}
+
+func (rt *Runtime) in() io.Reader {
+	if rt.Stdin != nil {
+		return rt.Stdin
+	}
+	return os.Stdin
+}
+
+func EstimateVRAM(m catalog.Model, context int) vram.Estimate {
+	if context <= 0 {
+		context = m.DefaultContext
+	}
+	if context <= 0 {
+		context = config.DefaultContext
+	}
+	if m.Backend == backend.VLLM {
+		return vram.FromSafetensors(m.ParamCount, m.DType, m.Layers, m.KVHeads, m.HeadDim, context)
+	}
+	return vram.FromGGUF(m.FileBytes, m.Layers, m.KVHeads, m.HeadDim, context)
+}
+
+func ContextFor(m catalog.Model, override int) int {
+	ctx := override
+	if ctx <= 0 {
+		ctx = m.DefaultContext
+	}
+	if ctx <= 0 {
+		ctx = config.DefaultContext
+	}
+	if m.MaxContext > 0 && ctx > m.MaxContext {
+		ctx = m.MaxContext
+	}
+	return ctx
+}
+
+func (rt *Runtime) Price(m catalog.Model, context int, maxPrice float64) (vast.PriceRange, vram.Estimate, error) {
+	ctx := ContextFor(m, context)
+	est := EstimateVRAM(m, ctx)
+	disk := launch.DiskGB(m)
+	offers, err := rt.Vast.SearchOffers(est.TotalMB, maxPrice, disk, false)
+	if err != nil {
+		return vast.PriceRange{}, est, err
+	}
+	offers = vast.FilterOffers(offers, est.TotalMB, maxPrice, disk)
+	return vast.SummarizePrices(offers), est, nil
+}
+
+func PrintPrice(w io.Writer, m catalog.Model, est vram.Estimate, pr vast.PriceRange, maxPrice float64) {
+	fmt.Fprintf(w, "model:     %s (%s)\n", m.Name, m.Repo)
+	fmt.Fprintf(w, "backend:   %s\n", m.Backend)
+	fmt.Fprintf(w, "vram est:  %d MB (%s weights + %s kv)\n", est.TotalMB, vram.FormatGB(est.WeightBytes), vram.FormatGB(est.KVBytes))
+	fmt.Fprintf(w, "max price: $%.2f/hr\n", maxPrice)
+	if pr.Count == 0 {
+		fmt.Fprintf(w, "offers:    0 matching live offers\n")
+		return
+	}
+	fmt.Fprintf(w, "offers:    %d\n", pr.Count)
+	fmt.Fprintf(w, "cheapest:  $%.3f/hr\n", pr.Cheapest)
+	fmt.Fprintf(w, "typical:   $%.3f/hr\n", pr.Typical)
+	fmt.Fprintf(w, "fastest:   $%.3f/hr\n", pr.Fastest)
+}
+
+type UpOptions struct {
+	Model    catalog.Model
+	Context  int
+	MaxPrice float64
+	Backend  string
+	Yes      bool
+	Direct   bool
+	Timeout  time.Duration
+	EnvPath  string
+	Hold     bool
+}
+
+func (rt *Runtime) Up(opt UpOptions) error {
+	m := opt.Model
+	if opt.Backend != "" {
+		b, err := backend.Normalize(opt.Backend)
+		if err != nil {
+			return err
+		}
+		if b != "" {
+			m.Backend = b
+		}
+	}
+	if warn := backend.WarnUnsupported(m.Backend, m.Architecture); warn != "" {
+		fmt.Fprintf(rt.err(), "warning: %s\n", warn)
+	}
+	if opt.MaxPrice <= 0 {
+		opt.MaxPrice = config.DefaultMaxPrice
+	}
+	if opt.Timeout <= 0 {
+		opt.Timeout = 30 * time.Minute
+	}
+	if opt.EnvPath == "" {
+		opt.EnvPath = ".env"
+	}
+
+	pr, est, err := rt.Price(m, opt.Context, opt.MaxPrice)
+	if err != nil {
+		return err
+	}
+	PrintPrice(rt.out(), m, est, pr, opt.MaxPrice)
+	if pr.Count == 0 {
+		return fmt.Errorf("no live offers fit this model under $%.2f/hr", opt.MaxPrice)
+	}
+	offer := pr.CheapestOffer
+	fmt.Fprintf(rt.out(), "renting:   offer %d  %dx %s  $%.3f/hr\n", offer.ID, max(offer.NumGPUs, 1), offer.GPUName, offer.DPHTotal)
+	if !opt.Yes {
+		fmt.Fprintf(rt.out(), "rent this GPU? [y/N] ")
+		line, _ := bufio.NewReader(rt.in()).ReadString('\n')
+		if strings.ToLower(strings.TrimSpace(line)) != "y" && strings.ToLower(strings.TrimSpace(line)) != "yes" {
+			return fmt.Errorf("cancelled")
+		}
+	}
+
+	if _, err := config.EnsureDir(); err != nil {
+		return err
+	}
+	keyPath, err := config.SSHKeyPath()
+	if err != nil {
+		return err
+	}
+	kp, err := sshx.LoadOrCreate(keyPath)
+	if err != nil {
+		return err
+	}
+	if err := rt.ensureSSHKey(kp.Public); err != nil {
+		return err
+	}
+
+	apiKey, err := randomKey()
+	if err != nil {
+		return err
+	}
+	labelID, err := randomID()
+	if err != nil {
+		return err
+	}
+	label := vast.LabelFor(labelID)
+	ctx := ContextFor(m, opt.Context)
+	req := vast.CreateRequest{
+		Image:         backend.Image(m.Backend),
+		Label:         label,
+		Disk:          launch.DiskGB(m),
+		Runtype:       "ssh_direct",
+		Onstart:       launch.Onstart(m, ctx, apiKey, config.HFToken(), opt.Direct),
+		Env:           launch.Env(m, apiKey, config.HFToken(), opt.Direct),
+		CancelUnavail: true,
+	}
+
+	id, err := rt.Vast.CreateInstance(offer.ID, req)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(rt.out(), "instance:  %d (%s)\n", id, label)
+
+	destroyed := false
+	destroy := func(reason string) {
+		if destroyed {
+			return
+		}
+		destroyed = true
+		fmt.Fprintf(rt.err(), "destroying instance %d (%s)\n", id, reason)
+		if err := rt.Vast.DestroyInstance(id); err != nil {
+			fmt.Fprintf(rt.err(), "warning: destroy failed: %v\n", err)
+			return
+		}
+		_ = rt.verifyGone(id)
+		_ = Clear()
+	}
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-sig:
+			destroy("interrupt")
+			os.Exit(130)
+		case <-done:
+		}
+	}()
+
+	deadline := time.Now().Add(opt.Timeout)
+	inst, err := rt.waitRunning(id, deadline)
+	if err != nil {
+		destroy("failed to start")
+		return err
+	}
+
+	remotePort := backend.Port(m.Backend)
+	var baseURL string
+	var tunnel *sshx.Tunnel
+	localPort := 0
+
+	if opt.Direct {
+		host := inst.PublicIP
+		port := remotePort
+		if host == "" {
+			host = inst.SSHHost
+		}
+		baseURL = fmt.Sprintf("http://%s:%d/v1", host, port)
+	} else {
+		if inst.SSHHost == "" || inst.SSHPort == 0 {
+			destroy("missing ssh endpoint")
+			return fmt.Errorf("instance has no ssh host/port")
+		}
+		fmt.Fprintf(rt.out(), "ssh:       %s:%d\n", inst.SSHHost, inst.SSHPort)
+		client, err := sshx.WaitSSH(inst.SSHHost, inst.SSHPort, "root", kp.Signer, deadline)
+		if err != nil {
+			destroy("ssh failed")
+			return err
+		}
+		lp, err := sshx.FreePort()
+		if err != nil {
+			_ = client.Close()
+			destroy("local port")
+			return err
+		}
+		tunnel, err = sshx.StartTunnel(client, lp, remotePort)
+		if err != nil {
+			_ = client.Close()
+			destroy("tunnel failed")
+			return err
+		}
+		defer func() { _ = tunnel.Close() }()
+		localPort = lp
+		if host, p, err := splitHostPort(tunnel.Local); err == nil {
+			localPort = p
+			baseURL = fmt.Sprintf("http://%s:%d/v1", host, p)
+		} else {
+			baseURL = fmt.Sprintf("http://127.0.0.1:%d/v1", lp)
+		}
+	}
+
+	fmt.Fprintf(rt.out(), "waiting for /v1/models ...\n")
+	if err := WaitModels(baseURL, apiKey, deadline); err != nil {
+		destroy("health check failed")
+		return err
+	}
+	fmt.Fprintf(rt.out(), "health:    ok\n")
+	if err := ToolCallCheck(baseURL, apiKey, servedName(m)); err != nil {
+		fmt.Fprintf(rt.err(), "warning: %v\n", err)
+	} else {
+		fmt.Fprintf(rt.out(), "tools:     ok\n")
+	}
+
+	st := &State{
+		InstanceID: id,
+		Label:      label,
+		Model:      servedName(m),
+		Repo:       m.Repo,
+		Backend:    m.Backend,
+		APIKey:     apiKey,
+		LocalPort:  localPort,
+		RemotePort: remotePort,
+		Direct:     opt.Direct,
+		BaseURL:    baseURL,
+		DPHTotal:   inst.DPHTotal,
+		SSHHost:    inst.SSHHost,
+		SSHPort:    inst.SSHPort,
+	}
+	if st.DPHTotal == 0 {
+		st.DPHTotal = offer.DPHTotal
+	}
+	if err := Save(st); err != nil {
+		destroy("state write failed")
+		return err
+	}
+	if err := envfile.Write(opt.EnvPath, envfile.Endpoint{BaseURL: baseURL, APIKey: apiKey, Model: servedName(m)}); err != nil {
+		destroy("env write failed")
+		return err
+	}
+
+	fmt.Fprintf(rt.out(), "\nendpoint ready\n")
+	fmt.Fprintf(rt.out(), "OPENAI_BASE_URL=%s\n", baseURL)
+	fmt.Fprintf(rt.out(), "OPENAI_API_KEY=%s\n", apiKey)
+	fmt.Fprintf(rt.out(), "MODEL=%s\n", servedName(m))
+	fmt.Fprintf(rt.out(), "wrote %s\n", opt.EnvPath)
+	if opt.Direct {
+		fmt.Fprintf(rt.out(), "direct public port is open; keep the API key secret\n")
+		fmt.Fprintf(rt.out(), "run vastly down when finished\n")
+		return nil
+	}
+	fmt.Fprintf(rt.out(), "tunnel is in the foreground; Ctrl-C destroys the instance\n")
+	fmt.Fprintf(rt.out(), "in another terminal: source .env && vastly goose\n")
+
+	if !opt.Hold {
+		return nil
+	}
+	<-sig
+	destroy("interrupt")
+	return nil
+}
+
+func servedName(m catalog.Model) string {
+	if m.Backend == backend.VLLM {
+		return m.Repo
+	}
+	if m.Name != "" {
+		return m.Name
+	}
+	return m.Repo
+}
+
+func (rt *Runtime) waitRunning(id int64, deadline time.Time) (*vast.Instance, error) {
+	for time.Now().Before(deadline) {
+		inst, err := rt.Vast.GetInstance(id)
+		if err != nil {
+			time.Sleep(5 * time.Second)
+			continue
+		}
+		st := strings.ToLower(inst.ActualStatus)
+		switch st {
+		case "running":
+			return inst, nil
+		case "exited", "unknown", "offline":
+			return nil, fmt.Errorf("instance entered status %s", inst.ActualStatus)
+		}
+		time.Sleep(5 * time.Second)
+	}
+	return nil, fmt.Errorf("timed out waiting for instance %d", id)
+}
+
+func (rt *Runtime) verifyGone(id int64) error {
+	deadline := time.Now().Add(45 * time.Second)
+	for time.Now().Before(deadline) {
+		inst, err := rt.Vast.GetInstance(id)
+		if err != nil {
+			return nil
+		}
+		if inst == nil || inst.ActualStatus == "" {
+			return nil
+		}
+		time.Sleep(3 * time.Second)
+	}
+	return fmt.Errorf("instance %d still present after destroy", id)
+}
+
+func (rt *Runtime) ensureSSHKey(pub string) error {
+	keys, err := rt.Vast.ListSSHKeys()
+	if err != nil {
+		// Some accounts return a different shape; try to create anyway.
+		return rt.Vast.CreateSSHKey(pub)
+	}
+	want := strings.TrimSpace(pub)
+	for _, k := range keys {
+		if strings.Contains(k, strings.Fields(want)[1]) {
+			return nil
+		}
+	}
+	return rt.Vast.CreateSSHKey(pub)
+}
+
+func (rt *Runtime) Status() error {
+	list, err := rt.Vast.ListInstances()
+	if err != nil {
+		return err
+	}
+	st, _ := Load()
+	n := 0
+	now := time.Now()
+	for _, inst := range list {
+		if !vast.IsVastlyLabel(inst.Label) {
+			continue
+		}
+		n++
+		cost := 0.0
+		if inst.StartDate > 0 && inst.DPHTotal > 0 {
+			hours := now.Sub(time.Unix(int64(inst.StartDate), 0)).Hours()
+			if hours > 0 {
+				cost = hours * inst.DPHTotal
+			}
+		}
+		fmt.Fprintf(rt.out(), "instance %d  %s  %s  $%.3f/hr  spent~$%.3f  %s\n",
+			inst.ID, inst.Label, inst.ActualStatus, inst.DPHTotal, cost, inst.GPUName)
+		if st != nil && st.InstanceID == inst.ID {
+			fmt.Fprintf(rt.out(), "  endpoint %s  model %s\n", st.BaseURL, st.Model)
+		}
+	}
+	if n == 0 {
+		fmt.Fprintf(rt.out(), "no vastly instances\n")
+	}
+	return nil
+}
+
+func (rt *Runtime) Down(all bool) error {
+	list, err := rt.Vast.ListInstances()
+	if err != nil {
+		return err
+	}
+	st, _ := Load()
+	var ids []int64
+	if all {
+		for _, inst := range list {
+			if vast.IsVastlyLabel(inst.Label) {
+				ids = append(ids, inst.ID)
+			}
+		}
+	} else if st != nil && st.InstanceID != 0 {
+		ids = append(ids, st.InstanceID)
+	} else {
+		for _, inst := range list {
+			if vast.IsVastlyLabel(inst.Label) {
+				ids = append(ids, inst.ID)
+			}
+		}
+		if len(ids) > 1 {
+			return fmt.Errorf("multiple vastly instances; use vastly down --all")
+		}
+	}
+	if len(ids) == 0 {
+		fmt.Fprintf(rt.out(), "nothing to destroy\n")
+		_ = Clear()
+		return nil
+	}
+	for _, id := range ids {
+		fmt.Fprintf(rt.out(), "destroying %d\n", id)
+		if err := rt.Vast.DestroyInstance(id); err != nil {
+			return err
+		}
+		if err := rt.verifyGone(id); err != nil {
+			return err
+		}
+		fmt.Fprintf(rt.out(), "destroyed %d\n", id)
+	}
+	_ = Clear()
+	return nil
+}
+
+func randomKey() (string, error) {
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "vk-" + hex.EncodeToString(b[:]), nil
+}
+
+func randomID() (string, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func splitHostPort(addr string) (string, int, error) {
+	host, port, err := splitHP(addr)
+	return host, port, err
+}
+
+func splitHP(addr string) (string, int, error) {
+	h, p, err := netSplit(addr)
+	return h, p, err
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}

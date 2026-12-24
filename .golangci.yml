@@ -1,0 +1,23 @@
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  enable:
+    - govet
+    - errcheck
+    - staticcheck
+    - unused
+    - ineffassign
+    - gofmt
+    - goimports
+
+issues:
+  exclude-use-default: false
+  exclude-rules:
+    - path: _test\.go
+      linters: [errcheck]
+    - linters: [errcheck]
+      text: "Error return value of `fmt.Fprintf` is not checked"
+    - linters: [errcheck]
+      text: "Error return value of `fmt.Fprintln` is not checked"
