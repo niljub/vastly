@@ -39,7 +39,7 @@ func newRoot(version string) *cobra.Command {
 		SilenceErrors: true,
 		Version:       version,
 	}
-	root.AddCommand(modelsCmd(), priceCmd(), upCmd(), statusCmd(), downCmd(), gooseCmd())
+	root.AddCommand(modelsCmd(), priceCmd(), upCmd(), statusCmd(), downCmd(), gooseCmd(), hostsCmd())
 	return root
 }
 
@@ -187,6 +187,18 @@ func addModel(input, name, quant string, context int) error {
 		m.HeadDim = hf.HeadDim(cfg)
 		m.MaxContext = cfg.MaxPositionEmbeddings
 		m.ToolParser = backend.ToolParser(m.Architecture, cfg.ModelType, "")
+		var weightBytes int64
+		for _, e := range tree {
+			if strings.HasSuffix(strings.ToLower(e.Path), ".safetensors") {
+				weightBytes += e.Bytes()
+				m.Files = append(m.Files, e.Path)
+			}
+		}
+		if weightBytes > 0 {
+			m.FileBytes = weightBytes
+		} else if info.Safetensors != nil && info.Safetensors.TotalFileSize > 0 {
+			m.FileBytes = info.Safetensors.TotalFileSize
+		}
 	}
 	if m.MaxContext > 0 && m.DefaultContext > m.MaxContext {
 		m.DefaultContext = m.MaxContext
@@ -226,14 +238,17 @@ func nonTTYQuantError(tiers []hf.QuantTier) string {
 }
 
 type offerFlags struct {
-	minComputeCap   int
-	minCUDA         float64
-	minMemBW        float64
-	minReliability  float64
-	minInetDown     float64
-	allowUnverified bool
-	allowARM        bool
-	allowCMP        bool
+	minComputeCap    int
+	minCUDA          float64
+	minMemBW         float64
+	minReliability   float64
+	minInetDown      float64
+	allowUnverified  bool
+	allowARM         bool
+	allowCMP         bool
+	datacenterOnly   bool
+	noDatacenterPref bool
+	minRealDown      float64
 }
 
 func addOfferFlags(cmd *cobra.Command, f *offerFlags) {
@@ -245,6 +260,8 @@ func addOfferFlags(cmd *cobra.Command, f *offerFlags) {
 	cmd.Flags().BoolVar(&f.allowUnverified, "allow-unverified", false, "include unverified hosts")
 	cmd.Flags().BoolVar(&f.allowARM, "allow-arm", false, "include non-amd64 hosts")
 	cmd.Flags().BoolVar(&f.allowCMP, "allow-cmp", false, "include CMP mining cards")
+	cmd.Flags().BoolVar(&f.datacenterOnly, "datacenter-only", false, "only consider datacenter hosts")
+	cmd.Flags().BoolVar(&f.noDatacenterPref, "no-datacenter-pref", false, "do not rank datacenter hosts first")
 }
 
 func (f offerFlags) filter(backend string, maxPrice float64) vast.Filter {
@@ -262,6 +279,8 @@ func (f offerFlags) filter(backend string, maxPrice float64) vast.Filter {
 		out.CPUArch = ""
 	}
 	out.AllowCMP = f.allowCMP
+	out.DatacenterOnly = f.datacenterOnly
+	out.PreferDatacenter = !f.noDatacenterPref
 	return out
 }
 
@@ -347,17 +366,18 @@ func upCmd() *cobra.Command {
 				return err
 			}
 			return rt.Up(session.UpOptions{
-				Model:    m,
-				Context:  context,
-				MaxPrice: maxPrice,
-				Backend:  backendOverride,
-				Yes:      yes,
-				Direct:   direct,
-				Timeout:  timeout,
-				EnvPath:  ".env",
-				Hold:     !direct,
-				Filter:   flags.filter(be, maxPrice),
-				DiskGB:   disk,
+				Model:           m,
+				Context:         context,
+				MaxPrice:        maxPrice,
+				Backend:         backendOverride,
+				Yes:             yes,
+				Direct:          direct,
+				Timeout:         timeout,
+				EnvPath:         ".env",
+				Hold:            !direct,
+				Filter:          flags.filter(be, maxPrice),
+				DiskGB:          disk,
+				MinRealDownMBps: flags.minRealDown,
 			})
 		},
 	}
@@ -368,7 +388,37 @@ func upCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&direct, "direct", false, "expose a public port instead of an SSH tunnel")
 	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "give up and destroy if the endpoint is not ready")
 	cmd.Flags().IntVar(&disk, "disk", 0, "requested disk size in GB (0 = automatic)")
+	cmd.Flags().Float64Var(&flags.minRealDown, "min-real-down", 30, "minimum measured download speed in MB/s before switching hosts")
 	addOfferFlags(cmd, &flags)
+	return cmd
+}
+
+func hostsCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "hosts",
+		Short: "Show remembered host download speeds",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			recs, err := session.LoadHosts()
+			if err != nil {
+				return err
+			}
+			if len(recs) == 0 {
+				fmt.Println("no remembered hosts")
+				return nil
+			}
+			for _, h := range recs {
+				fmt.Printf("machine %d  host %d  %.1f MB/s  %s\n", h.MachineID, h.HostID, h.MBps, h.MeasuredAt.Format(time.RFC3339))
+			}
+			return nil
+		},
+	}
+	cmd.AddCommand(&cobra.Command{
+		Use:   "clear",
+		Short: "Forget remembered host download speeds",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return session.ClearHosts()
+		},
+	})
 	return cmd
 }
 

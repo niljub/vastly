@@ -61,23 +61,42 @@ func TestFilterRejectsBadHardware(t *testing.T) {
 	}
 }
 
-func TestRankPrefersFasterHostOverSlightlyCheaperSlowOne(t *testing.T) {
-	slow := goodOffer(1, "RTX 4090", 0.40, 40, 200, 1008, 890)
-	fast := goodOffer(2, "RTX 4090", 0.48, 40, 2000, 1008, 890)
-	best, ok := BestOffer([]Offer{slow, fast}, 36_000_000_000)
+func TestRankPrefersDatacenter(t *testing.T) {
+	community := goodOffer(1, "RTX 4090", 0.36, 40, 2000, 1008, 890)
+	dc := goodOffer(2, "RTX 4090", 0.71, 40, 200, 1008, 890)
+	dc.Datacenter = true
+	best, ok := BestOffer([]Offer{community, dc}, 36_000_000_000)
 	if !ok || best.ID != 2 {
-		t.Fatalf("expected faster host, got %+v", best)
+		t.Fatalf("expected datacenter host, got %+v", best)
+	}
+	best, ok = BestOfferOpts([]Offer{community, dc}, RankOpts{ModelBytes: 36_000_000_000, PreferDatacenter: false})
+	if !ok || best.ID != 1 {
+		t.Fatalf("expected cheaper community host, got %+v", best)
 	}
 }
 
 func TestDownloadETA(t *testing.T) {
-	// 36 GB at 800 Mb/s = 36e9 / (800e6/8) = 360 seconds
-	got := DownloadETA(36_000_000_000, 800)
-	if got < 350*time.Second || got > 370*time.Second {
+	got := ConservativeETA(36_000_000_000, false, 0)
+	// 36 GB at a conservative 20 MB/s is 30 minutes, not the advertised ~44s.
+	if got < 29*time.Minute || got > 31*time.Minute {
 		t.Fatalf("eta=%s", got)
 	}
-	if FormatETA(got) != "6m" {
+	if FormatETA(got) != "30m" {
 		t.Fatalf("format=%s", FormatETA(got))
+	}
+}
+
+func TestDatacenterOnlyFilter(t *testing.T) {
+	f := DefaultFilter("llamacpp")
+	f.MinVRAMMB = 16000
+	f.MaxPrice = 1.20
+	f.DatacenterOnly = true
+	community := goodOffer(1, "RTX 4090", 0.36, 40, 800, 1008, 890)
+	dc := goodOffer(2, "A100", 0.60, 50, 800, 1500, 800)
+	dc.HostingType = 1
+	fit := FilterOffers([]Offer{community, dc}, f)
+	if len(fit) != 1 || fit[0].ID != 2 {
+		t.Fatalf("%+v", fit)
 	}
 }
 

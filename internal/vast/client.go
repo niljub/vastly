@@ -45,6 +45,14 @@ type Offer struct {
 	Verification string  `json:"verification"`
 	InetDown     float64 `json:"inet_down"`
 	DirectPorts  int     `json:"direct_port_count"`
+	MachineID    int64   `json:"machine_id"`
+	HostID       int64   `json:"host_id"`
+	HostingType  int     `json:"hosting_type"`
+	Datacenter   bool    `json:"datacenter"`
+}
+
+func (o Offer) IsDatacenter() bool {
+	return o.Datacenter || o.HostingType == 1
 }
 
 func (o Offer) VRAMMB() float64 {
@@ -93,7 +101,6 @@ type sshKeyList struct {
 
 func (c *Client) SearchOffers(f Filter, needDirectPort bool) ([]Offer, error) {
 	body := map[string]any{
-		"limit":     128,
 		"type":      "ondemand",
 		"rentable":  map[string]any{"eq": true},
 		"rented":    map[string]any{"eq": false},

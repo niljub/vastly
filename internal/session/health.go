@@ -73,8 +73,8 @@ func ToolCallCheck(baseURL, apiKey, model string) error {
 				},
 			},
 		},
-		"tool_choice": "auto",
-		"max_tokens":  64,
+		"tool_choice": "required",
+		"max_tokens":  96,
 	}
 	b, _ := json.Marshal(payload)
 	req, err := http.NewRequest(http.MethodPost, url+"/chat/completions", bytes.NewReader(b))
@@ -83,7 +83,7 @@ func ToolCallCheck(baseURL, apiKey, model string) error {
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 180 * time.Second}
+	client := &http.Client{Timeout: 40 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -113,10 +113,7 @@ func ToolCallCheck(baseURL, apiKey, model string) error {
 	if len(msg.ToolCalls) > 0 {
 		return nil
 	}
-	if strings.TrimSpace(msg.Content) != "" || strings.TrimSpace(msg.Reasoning) != "" || strings.TrimSpace(msg.ReasoningContent) != "" {
-		return nil
-	}
-	return fmt.Errorf("tool-call check: model returned no tool call, content, or reasoning")
+	return fmt.Errorf("tool-call check: model did not return a tool call")
 }
 
 func Probe(baseURL string) bool {

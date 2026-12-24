@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -88,12 +89,23 @@ func (rt *Runtime) Price(m catalog.Model, context int, f vast.Filter) (vast.Pric
 	if f.MaxPrice <= 0 {
 		f.MaxPrice = config.DefaultMaxPrice
 	}
+	slowM, slowH, measured := SlowHostIDs(30)
+	if f.ExcludeMachines == nil {
+		f.ExcludeMachines = slowM
+	}
+	if f.ExcludeHosts == nil {
+		f.ExcludeHosts = slowH
+	}
 	offers, err := rt.Vast.SearchOffers(f, false)
 	if err != nil {
 		return vast.PriceRange{}, est, err
 	}
 	offers = vast.FilterOffers(offers, f)
-	return vast.SummarizePrices(offers, catalog.DownloadBytes(m)), est, nil
+	return vast.SummarizePricesOpts(offers, vast.RankOpts{
+		ModelBytes:       catalog.DownloadBytes(m),
+		PreferDatacenter: f.PreferDatacenter,
+		MeasuredMBps:     measured,
+	}), est, nil
 }
 
 func PrintPrice(w io.Writer, m catalog.Model, est vram.Estimate, pr vast.PriceRange, maxPrice float64, diskGB int) {
@@ -107,23 +119,48 @@ func PrintPrice(w io.Writer, m catalog.Model, est vram.Estimate, pr vast.PriceRa
 		return
 	}
 	fmt.Fprintf(w, "offers:    %d\n", pr.Count)
-	fmt.Fprintf(w, "cheapest:  $%.3f/hr  ready ~%s\n", pr.Cheapest, vast.FormatETA(pr.CheapestETA))
-	fmt.Fprintf(w, "typical:   $%.3f/hr  ready ~%s\n", pr.Typical, vast.FormatETA(pr.TypicalETA))
-	fmt.Fprintf(w, "fastest:   $%.3f/hr  ready ~%s\n", pr.Fastest, vast.FormatETA(pr.FastestETA))
+	fmt.Fprintf(w, "cheapest:  $%.3f/hr  ready ~%s%s\n", pr.Cheapest, vast.FormatETA(pr.CheapestETA), dcMark(pr.CheapestOffer))
+	fmt.Fprintf(w, "typical:   $%.3f/hr  ready ~%s%s\n", pr.Typical, vast.FormatETA(pr.TypicalETA), dcMark(typicalOffer(pr)))
+	fmt.Fprintf(w, "fastest:   $%.3f/hr  ready ~%s%s\n", pr.Fastest, vast.FormatETA(pr.FastestETA), dcMark(fastestOffer(pr)))
+	if pr.ChosenOffer.ID != 0 {
+		fmt.Fprintf(w, "chosen:    offer %d  $%.3f/hr%s\n", pr.ChosenOffer.ID, pr.ChosenOffer.DPHTotal, dcMark(pr.ChosenOffer))
+	}
+}
+
+func dcMark(o vast.Offer) string {
+	if o.IsDatacenter() {
+		return "  DC"
+	}
+	return ""
+}
+
+func typicalOffer(pr vast.PriceRange) vast.Offer {
+	if pr.ChosenOffer.DPHTotal == pr.Typical {
+		return pr.ChosenOffer
+	}
+	return pr.CheapestOffer
+}
+
+func fastestOffer(pr vast.PriceRange) vast.Offer {
+	return pr.ChosenOffer
 }
 
 type UpOptions struct {
-	Model    catalog.Model
-	Context  int
-	MaxPrice float64
-	Backend  string
-	Yes      bool
-	Direct   bool
-	Timeout  time.Duration
-	EnvPath  string
-	Hold     bool
-	Filter   vast.Filter
-	DiskGB   int
+	Model           catalog.Model
+	Context         int
+	MaxPrice        float64
+	Backend         string
+	Yes             bool
+	Direct          bool
+	Timeout         time.Duration
+	EnvPath         string
+	Hold            bool
+	Filter          vast.Filter
+	DiskGB          int
+	MinRealDownMBps float64
+	MaxDownloadETA  time.Duration
+	MaxRetries      int
+	Attempt         int
 }
 
 func (rt *Runtime) Up(opt UpOptions) error {
@@ -149,6 +186,11 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	if opt.EnvPath == "" {
 		opt.EnvPath = ".env"
 	}
+	if opt.MaxRetries <= 0 {
+		opt.MaxRetries = 3
+	}
+	_ = WritePID()
+	defer func() { _ = ClearPID() }()
 
 	f := opt.Filter
 	if f.MaxPrice <= 0 {
@@ -168,8 +210,8 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	if offer.ID == 0 {
 		offer = pr.CheapestOffer
 	}
-	fmt.Fprintf(rt.out(), "renting:   offer %d  %dx %s  $%.3f/hr\n", offer.ID, max(offer.NumGPUs, 1), offer.GPUName, offer.DPHTotal)
-	fmt.Fprintf(rt.out(), "host:      inet_down=%.0f Mb/s  gpu_mem_bw=%.0f GB/s  compute_cap=%.1f\n", offer.InetDown, offer.GPUMemBW, float64(offer.ComputeCap)/100)
+	fmt.Fprintf(rt.out(), "renting:   offer %d  %dx %s  $%.3f/hr incl. storage%s\n", offer.ID, max(offer.NumGPUs, 1), offer.GPUName, offer.DPHTotal, dcMark(offer))
+	fmt.Fprintf(rt.out(), "host:      advertised inet_down=%.0f (unreliable)  gpu_mem_bw=%.0f GB/s  compute_cap=%.1f\n", offer.InetDown, offer.GPUMemBW, float64(offer.ComputeCap)/100)
 	if !opt.Yes {
 		fmt.Fprintf(rt.out(), "rent this GPU? [y/N] ")
 		line, _ := bufio.NewReader(rt.in()).ReadString('\n')
@@ -313,9 +355,50 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	if tunnel != nil {
 		sshForProgress = tunnel.Client()
 	}
-	if err := rt.waitHealthy(id, baseURL, apiKey, deadline, m, sshForProgress); err != nil {
+	minMBps := opt.MinRealDownMBps
+	if minMBps <= 0 {
+		minMBps = 30
+	}
+	maxETA := opt.MaxDownloadETA
+	if maxETA <= 0 {
+		maxETA = 25 * time.Minute
+	}
+	if err := rt.waitHealthy(id, baseURL, apiKey, deadline, m, sshForProgress, minMBps, maxETA); err != nil {
+		var slow slowDownloadError
+		if errors.As(err, &slow) {
+			_ = SaveHostMeasure(offer.MachineID, offer.HostID, slow.MBps)
+			destroy("slow download")
+			next := opt.Attempt + 1
+			if next >= opt.MaxRetries {
+				return fmt.Errorf("download stayed below %.0f MB/s after %d hosts", minMBps, opt.MaxRetries)
+			}
+			fmt.Fprintf(rt.out(), "host machine %d measured %.1f MB/s; retry %d/%d with the next offer\n", offer.MachineID, slow.MBps, next+1, opt.MaxRetries)
+			retry := opt
+			retry.Yes = true
+			retry.Attempt = next
+			retry.Filter = f
+			if retry.Filter.ExcludeMachines == nil {
+				retry.Filter.ExcludeMachines = map[int64]bool{}
+			}
+			if retry.Filter.ExcludeHosts == nil {
+				retry.Filter.ExcludeHosts = map[int64]bool{}
+			}
+			if offer.MachineID != 0 {
+				retry.Filter.ExcludeMachines[offer.MachineID] = true
+			}
+			if offer.HostID != 0 {
+				retry.Filter.ExcludeHosts[offer.HostID] = true
+			}
+			return rt.Up(retry)
+		}
 		destroy("health check failed")
 		return err
+	}
+	if sshForProgress != nil {
+		if n, err := measureDownload(sshForProgress); err == nil && n > 0 {
+			// Record a successful host using the catalog size over a nominal window if we have no better sample.
+			_ = n
+		}
 	}
 	fmt.Fprintf(rt.out(), "health:    ok\n")
 	if err := ToolCallCheck(baseURL, apiKey, servedName(m)); err != nil {
@@ -335,12 +418,12 @@ func (rt *Runtime) Up(opt UpOptions) error {
 		RemotePort: remotePort,
 		Direct:     opt.Direct,
 		BaseURL:    baseURL,
-		DPHTotal:   inst.DPHTotal,
+		DPHTotal:   offer.DPHTotal,
 		SSHHost:    inst.SSHHost,
 		SSHPort:    inst.SSHPort,
 	}
 	if st.DPHTotal == 0 {
-		st.DPHTotal = offer.DPHTotal
+		st.DPHTotal = inst.DPHTotal
 	}
 	if err := Save(st); err != nil {
 		destroy("state write failed")
@@ -382,7 +465,15 @@ func servedName(m catalog.Model) string {
 	return m.Repo
 }
 
-func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.Time, m catalog.Model, client *ssh.Client) error {
+type slowDownloadError struct {
+	MBps float64
+}
+
+func (e slowDownloadError) Error() string {
+	return fmt.Sprintf("download too slow: %.1f MB/s", e.MBps)
+}
+
+func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.Time, m catalog.Model, client *ssh.Client, minMBps float64, maxETA time.Duration) error {
 	clientWait := 3 * time.Second
 	var last error
 	prog := newProgressPrinter(rt.out())
@@ -390,6 +481,8 @@ func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.T
 	total := catalog.DownloadBytes(m)
 	var prevBytes int64
 	var prevAt time.Time
+	var measureStart time.Time
+	var measureBase int64
 	duFailed := false
 	loading := false
 	for time.Now().Before(deadline) {
@@ -426,6 +519,16 @@ func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.T
 					}
 				}
 				prevBytes, prevAt = n, now
+				if measureStart.IsZero() && n > 0 {
+					measureStart = now
+					measureBase = n
+				}
+				if !measureStart.IsZero() && now.Sub(measureStart) >= 75*time.Second {
+					slow, mbps := SlowDownload(now.Sub(measureStart), n-measureBase, total-measureBase, minMBps, maxETA)
+					if slow {
+						return slowDownloadError{MBps: mbps}
+					}
+				}
 				if n+50_000_000 >= total { // within 50 MB of the catalog size
 					loading = true
 					prog.line("loading into GPU", false)
@@ -556,8 +659,12 @@ func (rt *Runtime) Status() error {
 				cost = hours * inst.DPHTotal
 			}
 		}
-		fmt.Fprintf(rt.out(), "instance %d  %s  %s  $%.3f/hr  spent~$%.3f  %s\n",
-			inst.ID, inst.Label, inst.ActualStatus, inst.DPHTotal, cost, inst.GPUName)
+		price := inst.DPHTotal
+		if st != nil && st.InstanceID == inst.ID && st.DPHTotal > 0 {
+			price = st.DPHTotal
+		}
+		fmt.Fprintf(rt.out(), "instance %d  %s  %s  $%.3f/hr incl. storage  spent~$%.3f  %s\n",
+			inst.ID, inst.Label, inst.ActualStatus, price, cost, inst.GPUName)
 		if st != nil && st.InstanceID == inst.ID {
 			fmt.Fprintf(rt.out(), "  endpoint %s  model %s\n", st.BaseURL, st.Model)
 		}
@@ -569,6 +676,7 @@ func (rt *Runtime) Status() error {
 }
 
 func (rt *Runtime) Down(all bool) error {
+	_ = SignalUp()
 	list, err := rt.Vast.ListInstances()
 	if err != nil {
 		return err

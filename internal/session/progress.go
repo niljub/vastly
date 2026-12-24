@@ -76,11 +76,11 @@ func FormatProgress(phase string, downloaded, total int64, speedBps float64, eta
 		pct = 100
 	}
 	line := fmt.Sprintf("%s  %.0f%%  %.1f/%.1f GB", phase, pct, gb(downloaded), gb(total))
-	if speedBps > 0 {
+	if speedBps >= 500_000 { // hide speed/ETA when throughput is ~0
 		line += fmt.Sprintf("  %.1f MB/s", speedBps/1_000_000)
-	}
-	if eta > 0 {
-		line += "  ETA " + formatShortETA(eta)
+		if eta > 0 {
+			line += "  ETA " + formatShortETA(eta)
+		}
 	}
 	return line
 }
@@ -121,7 +121,7 @@ func measureDownload(client *ssh.Client) (int64, error) {
 }
 
 func pullPhase(status, msg string) string {
-	msg = strings.TrimSpace(msg)
+	msg = cleanPullMsg(msg)
 	if msg != "" {
 		return "image: " + msg
 	}
@@ -129,4 +129,46 @@ func pullPhase(status, msg string) string {
 		return "image: starting"
 	}
 	return "image: " + status
+}
+
+func cleanPullMsg(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return ""
+	}
+	line := msg
+	if i := strings.IndexAny(msg, "\r\n"); i >= 0 {
+		line = strings.TrimSpace(msg[:i])
+	}
+	low := strings.ToLower(line)
+	switch {
+	case strings.Contains(low, "apt") || strings.Contains(low, "debconf") || strings.Contains(low, "dpkg"):
+		return "preparing container"
+	case strings.Contains(low, "pull") || strings.Contains(low, "download") || strings.Contains(low, "extract"):
+		if len(line) > 72 {
+			line = line[:72]
+		}
+		return line
+	}
+	if len(line) > 72 {
+		line = line[:72]
+	}
+	return line
+}
+
+func SlowDownload(elapsed time.Duration, downloaded, total int64, minMBps float64, maxETA time.Duration) (bool, float64) {
+	if elapsed < 60*time.Second || downloaded <= 0 {
+		return false, 0
+	}
+	mbps := float64(downloaded) / elapsed.Seconds() / 1_000_000
+	if minMBps > 0 && mbps < minMBps {
+		return true, mbps
+	}
+	if maxETA > 0 && mbps > 0 && total > downloaded {
+		remain := time.Duration(float64(total-downloaded) / (mbps * 1_000_000) * float64(time.Second))
+		if remain > maxETA {
+			return true, mbps
+		}
+	}
+	return false, mbps
 }

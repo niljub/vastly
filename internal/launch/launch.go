@@ -47,16 +47,51 @@ func Onstart(m catalog.Model, context int, apiKey, hfToken string, bindAll bool)
 		b.WriteString("export HF_TOKEN=" + shellQuote(hfToken) + "\n")
 		b.WriteString("export HUGGING_FACE_HUB_TOKEN=" + shellQuote(hfToken) + "\n")
 	}
+	b.WriteString("export HF_HUB_ENABLE_HF_TRANSFER=1\n")
+	b.WriteString("python3 -m pip install -q hf_transfer >/dev/null 2>&1 || pip install -q hf_transfer >/dev/null 2>&1 || true\n")
 	if m.Backend == backend.VLLM {
 		parser := backend.ToolParser(m.Architecture, "", m.ToolParser)
 		_, _ = fmt.Fprintf(&b, "vllm serve %s --host %s --port %d --api-key %s --dtype auto --max-model-len %d --enable-auto-tool-choice --tool-call-parser %s --gpu-memory-utilization 0.90\n",
 			shellQuote(m.Repo), host, port, shellQuote(apiKey), context, shellQuote(parser))
 		return b.String()
 	}
+	files := m.Files
+	if len(files) == 0 && m.HFFile != "" {
+		files = []string{m.HFFile}
+	}
+	b.WriteString("mkdir -p /models\n")
+	b.WriteString("download() {\n")
+	b.WriteString("  url=\"$1\"; dest=\"$2\"\n")
+	b.WriteString("  if command -v aria2c >/dev/null 2>&1; then\n")
+	b.WriteString("    aria2c -x16 -s16 -k1M --allow-overwrite=true --auto-file-renaming=false -d \"$(dirname \"$dest\")\" -o \"$(basename \"$dest\")\" \"$url\" && return 0\n")
+	b.WriteString("  fi\n")
+	b.WriteString("  curl -L --fail --retry 3 -o \"$dest\" \"$url\"\n")
+	b.WriteString("}\n")
+	for _, f := range files {
+		url := "https://huggingface.co/" + m.Repo + "/resolve/main/" + f
+		dest := "/models/" + filepathBase(f)
+		_, _ = fmt.Fprintf(&b, "download %s %s\n", shellQuote(url), shellQuote(dest))
+	}
+	first := m.HFFile
+	if first == "" && len(files) > 0 {
+		first = files[0]
+	}
 	_, _ = fmt.Fprintf(&b, "BIN=/app/llama-server\nif [ ! -x \"$BIN\" ]; then BIN=$(command -v llama-server); fi\n")
-	_, _ = fmt.Fprintf(&b, "\"$BIN\" --hf-repo %s --hf-file %s --jinja --n-gpu-layers 99 --ctx-size %d --host %s --port %d --api-key %s\n",
+	_, _ = fmt.Fprintf(&b, "if [ -f %s ]; then\n", shellQuote("/models/"+filepathBase(first)))
+	_, _ = fmt.Fprintf(&b, "  \"$BIN\" -m %s --jinja --n-gpu-layers 99 --ctx-size %d --host %s --port %d --api-key %s\n",
+		shellQuote("/models/"+filepathBase(first)), context, host, port, shellQuote(apiKey))
+	b.WriteString("else\n")
+	_, _ = fmt.Fprintf(&b, "  \"$BIN\" --hf-repo %s --hf-file %s --jinja --n-gpu-layers 99 --ctx-size %d --host %s --port %d --api-key %s\n",
 		shellQuote(m.Repo), shellQuote(m.HFFile), context, host, port, shellQuote(apiKey))
+	b.WriteString("fi\n")
 	return b.String()
+}
+
+func filepathBase(p string) string {
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
 }
 
 func Env(m catalog.Model, apiKey, hfToken string, bindAll bool) map[string]string {
