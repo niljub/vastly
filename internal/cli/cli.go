@@ -476,14 +476,23 @@ func statusCmd() *cobra.Command {
 func downCmd() *cobra.Command {
 	var all bool
 	cmd := &cobra.Command{
-		Use:   "down",
+		Use:   "down [id]",
 		Short: "Destroy the current vastly instance (or all with --all)",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			rt, err := runtime()
 			if err != nil {
 				return err
 			}
-			return rt.Down(all)
+			var id int64
+			if len(args) == 1 {
+				n, err := strconv.ParseInt(args[0], 10, 64)
+				if err != nil || n <= 0 {
+					return fmt.Errorf("invalid instance id %q", args[0])
+				}
+				id = n
+			}
+			return rt.DownID(all, id)
 		},
 	}
 	cmd.Flags().BoolVar(&all, "all", false, "destroy every instance labeled vastly-*")

@@ -460,6 +460,80 @@ func TestRejectedCreateDoesNotDeleteUnrelatedID(t *testing.T) {
 	}
 }
 
+func TestDownIDDeletesOnlyThatInstance(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	if err := Save(&State{InstanceID: 447, Label: "vastly-old"}); err != nil {
+		t.Fatal(err)
+	}
+	destroyed := map[int64]bool{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		var list []vast.Instance
+		if !destroyed[447] {
+			list = append(list, vast.Instance{ID: 447, Label: "vastly-old", ActualStatus: "running"})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": list})
+	})
+	mux.HandleFunc("/api/v0/instances/447/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			destroyed[447] = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		}
+	})
+	mux.HandleFunc("/api/v0/instances/999/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			destroyed[999] = true
+			t.Error("down 999 deleted an instance")
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+	if err := rt.DownID(false, 999); err == nil {
+		t.Fatal("down 999 must error")
+	}
+	if destroyed[447] || destroyed[999] {
+		t.Fatalf("wrong instance deleted: %v", destroyed)
+	}
+}
+
+func TestPlainDownRefusesTwoMatches(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	if err := Save(&State{Label: "vastly-same"}); err != nil {
+		t.Fatal(err)
+	}
+	destroyed := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{
+			{ID: 1, Label: "vastly-same", ActualStatus: "running"},
+			{ID: 2, Label: "vastly-same", ActualStatus: "running"},
+		}})
+	})
+	mux.HandleFunc("/api/v0/instances/1/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			destroyed++
+		}
+	})
+	mux.HandleFunc("/api/v0/instances/2/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			destroyed++
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+	err := rt.Down(false)
+	if err == nil || destroyed != 0 {
+		t.Fatalf("plain down must refuse two matches, destroyed=%d err=%v", destroyed, err)
+	}
+	if !strings.Contains(err.Error(), "1") || !strings.Contains(err.Error(), "2") {
+		t.Fatalf("refusal should list matches: %v", err)
+	}
+}
+
 func TestCreate429DoesNotRetry(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("VASTLY_CONFIG_DIR", dir)

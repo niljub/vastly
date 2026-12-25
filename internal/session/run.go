@@ -1099,6 +1099,10 @@ func upProcessAlive() bool {
 }
 
 func (rt *Runtime) Down(all bool) error {
+	return rt.DownID(all, 0)
+}
+
+func (rt *Runtime) DownID(all bool, wantID int64) error {
 	_ = SignalUp()
 	list, err := rt.Vast.ListInstances()
 	if err != nil {
@@ -1107,28 +1111,45 @@ func (rt *Runtime) Down(all bool) error {
 	}
 	st, _ := Load()
 	var ids []int64
-	if all {
+	if wantID != 0 {
+		if all {
+			return fmt.Errorf("down <id> cannot be combined with --all")
+		}
+		found := false
+		for _, inst := range list {
+			if inst.ID != wantID {
+				continue
+			}
+			found = true
+			if !vast.IsVastlyLabel(inst.Label) {
+				return fmt.Errorf("instance %d is not a vastly instance", wantID)
+			}
+			ids = append(ids, inst.ID)
+		}
+		if !found {
+			return fmt.Errorf("instance %d not found", wantID)
+		}
+	} else if all {
 		for _, inst := range list {
 			if vast.IsVastlyLabel(inst.Label) {
-				ids = append(ids, inst.ID)
-			}
-		}
-	} else if st != nil && st.InstanceID != 0 {
-		ids = append(ids, st.InstanceID)
-	} else if st != nil && st.Label != "" {
-		for _, inst := range list {
-			if inst.Label == st.Label {
 				ids = append(ids, inst.ID)
 			}
 		}
 	} else {
 		for _, inst := range list {
-			if vast.IsVastlyLabel(inst.Label) {
-				ids = append(ids, inst.ID)
+			if !vast.IsVastlyLabel(inst.Label) {
+				continue
 			}
+			if st != nil && st.InstanceID != 0 && inst.ID != st.InstanceID {
+				continue
+			}
+			if st != nil && st.InstanceID == 0 && st.Label != "" && inst.Label != st.Label {
+				continue
+			}
+			ids = append(ids, inst.ID)
 		}
 		if len(ids) > 1 {
-			return fmt.Errorf("multiple vastly instances; use vastly down --all")
+			return fmt.Errorf("multiple vastly instances %v; use vastly down <id> or vastly down --all", ids)
 		}
 	}
 	if len(ids) == 0 {
