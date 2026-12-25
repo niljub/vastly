@@ -57,7 +57,7 @@ func modelsCmd() *cobra.Command {
 				if m.Quant != "" {
 					extra += "  " + m.Quant
 				}
-				fmt.Printf("%-28s %-10s %s\n", m.Name, extra, m.Repo)
+				fmt.Printf("%-28s %-18s %-12s %s\n", m.Name, extra, catalog.ToolsStatus(m), m.Repo)
 			}
 			return nil
 		},
@@ -475,6 +475,9 @@ func gooseCmd() *cobra.Command {
 			}
 			host := strings.TrimSuffix(ep.BaseURL, "/")
 			host = strings.TrimSuffix(host, "/v1")
+			if m, err := catalog.Lookup(ep.Model); err == nil && catalog.ToolsStatus(m) == catalog.ToolsUnreliable {
+				fmt.Fprintf(os.Stderr, "warning: %s tools are unreliable; goose may print tool calls instead of running them. Prefer a model marked tools ok.\n", m.Name)
+			}
 			goose, err := exec.LookPath("goose")
 			if err != nil {
 				return fmt.Errorf("goose not found on PATH")

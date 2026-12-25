@@ -27,6 +27,7 @@ type Model struct {
 	MaxContext     int      `json:"max_context,omitempty"`
 	DefaultContext int      `json:"default_context,omitempty"`
 	ToolParser     string   `json:"tool_parser,omitempty"`
+	Tools          string   `json:"tools,omitempty"` // ok | unreliable | unknown
 	Notes          string   `json:"notes,omitempty"`
 }
 
@@ -46,6 +47,7 @@ func Defaults() []Model {
 			HeadDim:        256,
 			MaxContext:     1048576,
 			DefaultContext: 8192,
+			Tools:          "ok",
 			Notes:          "MoE GGUF, about 36 GB. Needs a recent llama.cpp build (qwen4exp).",
 		},
 		{
@@ -78,6 +80,7 @@ func Defaults() []Model {
 			MaxContext:     32768,
 			DefaultContext: 8192,
 			ToolParser:     "hermes",
+			Tools:          "unreliable",
 			Notes:          "Smaller safetensors example with the hermes tool parser.",
 		},
 	}

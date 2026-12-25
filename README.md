@@ -52,6 +52,8 @@ Shipped defaults:
 
 GGUF repos use the official `ghcr.io/ggml-org/llama.cpp:server-cuda` image. Safetensors repos use `vllm/vllm-openai`. Gated models need `HF_TOKEN`.
 
+`vastly models` includes a tools column: `ok`, `unreliable`, or `unknown`. After `up`, vastly runs a `tool_choice=auto` probe and stores the result in `tools.json`. A measured value overrides the shipped default. `unreliable` means auto mode often writes the call as text (`tool_calls` is null), so clients such as goose may print the command instead of running it. Prefer a model marked `ok` for tool use.
+
 ## Cost and safety
 
 - Default `--max-price` is **$1.20/hr**, including storage. Nothing is rented above that cap.

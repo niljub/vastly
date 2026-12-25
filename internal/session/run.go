@@ -411,8 +411,19 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	}
 	if err := ToolCallCheck(baseURL, apiKey, servedName(m)); err != nil {
 		fmt.Fprintf(rt.err(), "warning: %v\n", err)
-	} else {
+	}
+	status, probeErr := AutoToolProbe(baseURL, apiKey, servedName(m), 3)
+	if probeErr != nil && status != "ok" {
+		fmt.Fprintf(rt.err(), "warning: auto tool probe: %v\n", probeErr)
+	}
+	if status == "ok" {
 		fmt.Fprintf(rt.out(), "tools:     ok\n")
+	} else {
+		fmt.Fprintf(rt.out(), "tools:     unreliable (auto mode returns text)\n")
+		status = "unreliable"
+	}
+	if err := catalog.SaveToolResult(m.Name, m.Backend, status); err != nil {
+		fmt.Fprintf(rt.err(), "warning: could not save tool result: %v\n", err)
 	}
 
 	st := &State{

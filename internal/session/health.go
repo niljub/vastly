@@ -148,6 +148,117 @@ func ToolCallCheck(baseURL, apiKey, model string) error {
 	return fmt.Errorf("tool-call check: model did not return a tool call")
 }
 
+const (
+	ToolReplyProper      = "proper"
+	ToolReplyTextWrapped = "text"
+	ToolReplyPlain       = "plain"
+)
+
+// ClassifyToolReply distinguishes a real tool_calls entry from a call written
+// as text (XML/function_call tags) or a plain answer.
+func ClassifyToolReply(body []byte) string {
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content          string `json:"content"`
+				Reasoning        string `json:"reasoning"`
+				ReasoningContent string `json:"reasoning_content"`
+				ToolCalls        []any  `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil || len(parsed.Choices) == 0 {
+		return ToolReplyPlain
+	}
+	msg := parsed.Choices[0].Message
+	if len(msg.ToolCalls) > 0 {
+		return ToolReplyProper
+	}
+	text := strings.ToLower(msg.Content + "\n" + msg.Reasoning + "\n" + msg.ReasoningContent)
+	if strings.Contains(text, "<tool") || strings.Contains(text, "<function_call") || strings.Contains(text, "<tool_call") || strings.Contains(text, "```xml") {
+		return ToolReplyTextWrapped
+	}
+	return ToolReplyPlain
+}
+
+// AutoToolOK reports whether most auto-mode replies were proper tool_calls.
+func AutoToolOK(kinds []string) bool {
+	if len(kinds) == 0 {
+		return false
+	}
+	proper := 0
+	for _, k := range kinds {
+		if k == ToolReplyProper {
+			proper++
+		}
+	}
+	return proper*2 >= len(kinds)
+}
+
+func AutoToolProbe(baseURL, apiKey, model string, tries int) (string, error) {
+	if tries <= 0 {
+		tries = 3
+	}
+	url := strings.TrimRight(baseURL, "/")
+	if !strings.HasSuffix(url, "/v1") {
+		url += "/v1"
+	}
+	payload := map[string]any{
+		"model": model,
+		"messages": []map[string]string{
+			{"role": "user", "content": "What is the weather in Paris right now? Use the get_weather tool. Do not guess or answer in text."},
+		},
+		"tools": []map[string]any{
+			{
+				"type": "function",
+				"function": map[string]any{
+					"name":        "get_weather",
+					"description": "Return the current weather for a city",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"city": map[string]any{"type": "string"},
+						},
+						"required": []string{"city"},
+					},
+				},
+			},
+		},
+		"tool_choice": "auto",
+		"max_tokens":  128,
+	}
+	b, _ := json.Marshal(payload)
+	client := &http.Client{Timeout: 40 * time.Second}
+	kinds := make([]string, 0, tries)
+	var last error
+	for i := 0; i < tries; i++ {
+		req, err := http.NewRequest(http.MethodPost, url+"/chat/completions", bytes.NewReader(b))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			last = err
+			kinds = append(kinds, ToolReplyPlain)
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		_ = resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			last = fmt.Errorf("auto tool probe HTTP %d", resp.StatusCode)
+			kinds = append(kinds, ToolReplyPlain)
+			continue
+		}
+		kinds = append(kinds, ClassifyToolReply(body))
+	}
+	if AutoToolOK(kinds) {
+		return "ok", last
+	}
+	return "unreliable", last
+}
+
 func Probe(baseURL string) bool {
 	client := &http.Client{Timeout: 2 * time.Second}
 	url := strings.TrimRight(baseURL, "/")
