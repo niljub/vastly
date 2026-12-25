@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -457,6 +458,37 @@ func TestRejectedCreateDoesNotDeleteUnrelatedID(t *testing.T) {
 	_ = rt.Up(UpOptions{Model: m, MaxPrice: 1.20, Yes: true, Timeout: 2 * time.Second, EnvPath: filepath.Join(dir, ".env")})
 	if deleted == 999 {
 		t.Fatal("deleted unrelated instance from rejected create response")
+	}
+}
+
+func TestDownWithoutSessionLeavesEnv(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	wd, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(wd) }()
+	original := "KEEP=1\nOPENAI_BASE_URL=http://user\n"
+	if err := os.WriteFile(".env", []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}}
+	if err := rt.Down(false); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(".env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != original {
+		t.Fatalf("no-session down changed .env: %q", b)
 	}
 }
 

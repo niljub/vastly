@@ -24,6 +24,7 @@ func Write(path string, ep Endpoint) error {
 	lines = upsert(lines, "OPENAI_BASE_URL", ep.BaseURL)
 	lines = upsert(lines, "OPENAI_API_KEY", ep.APIKey)
 	lines = upsert(lines, "MODEL", ep.Model)
+	lines = dropDuplicateManaged(lines)
 	return writeAtomic(path, lines)
 }
 
@@ -125,6 +126,35 @@ func upsert(lines []string, key, value string) []string {
 		}
 	}
 	return append(lines, line)
+}
+
+func dropDuplicateManaged(lines []string) []string {
+	seen := map[string]bool{}
+	out := lines[:0]
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if trim == "" || strings.HasPrefix(trim, "#") || !strings.Contains(line, "=") {
+			out = append(out, line)
+			continue
+		}
+		k, _, _ := strings.Cut(line, "=")
+		key := strings.TrimSpace(k)
+		managed := false
+		for _, want := range endpointKeys {
+			if key == want {
+				managed = true
+				break
+			}
+		}
+		if managed && seen[key] {
+			continue
+		}
+		if managed {
+			seen[key] = true
+		}
+		out = append(out, line)
+	}
+	return out
 }
 
 func quote(v string) string {

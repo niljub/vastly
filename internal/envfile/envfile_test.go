@@ -56,6 +56,32 @@ func TestWritePreservesLongLinesAndForcesMode(t *testing.T) {
 	}
 }
 
+func TestWriteCollapsesDuplicateManagedKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	original := "KEEP=1\nOPENAI_BASE_URL=http://old\nMODEL=old\nOPENAI_API_KEY=stale\nOPENAI_BASE_URL=http://older\n"
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(path, Endpoint{BaseURL: "http://new/v1", APIKey: "fresh", Model: "new"}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(b)
+	if !strings.Contains(text, "KEEP=1\n") {
+		t.Fatalf("unrelated line changed: %q", text)
+	}
+	if strings.Count(text, "OPENAI_BASE_URL=") != 1 || strings.Count(text, "OPENAI_API_KEY=") != 1 || strings.Count(text, "MODEL=") != 1 {
+		t.Fatalf("duplicate managed keys remain: %q", text)
+	}
+	if !strings.Contains(text, "OPENAI_API_KEY=fresh") || strings.Contains(text, "stale") || strings.Contains(text, "http://old") {
+		t.Fatalf("stale managed values remain: %q", text)
+	}
+}
+
 func TestRemoveEndpointKeepsOtherKeys(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".env")
