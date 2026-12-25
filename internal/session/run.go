@@ -83,10 +83,15 @@ func EstimateVRAM(m catalog.Model, context int) vram.Estimate {
 	if context <= 0 {
 		context = config.DefaultContext
 	}
+	fileBytes := m.FileBytes
 	if m.Backend == backend.VLLM && m.ParamCount > 0 {
-		return vram.FromSafetensors(m.ParamCount, m.DType, m.Layers, m.KVHeads, m.HeadDim, context)
+		est := vram.FromSafetensors(m.ParamCount, m.DType, m.Layers, m.KVHeads, m.HeadDim, context)
+		if fileBytes > est.WeightBytes {
+			return vram.FromGGUF(fileBytes, m.Layers, m.KVHeads, m.HeadDim, context)
+		}
+		return est
 	}
-	return vram.FromGGUF(m.FileBytes, m.Layers, m.KVHeads, m.HeadDim, context)
+	return vram.FromGGUF(fileBytes, m.Layers, m.KVHeads, m.HeadDim, context)
 }
 
 func RequireWeightSize(m catalog.Model) error {
@@ -269,6 +274,11 @@ func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
 	}
 	if err := hf.RequireCompleteShards(m.Files); err != nil {
 		return err
+	}
+	if len(m.Files) > 0 {
+		if err := hf.VerifyArtifacts(m.Repo, m.Files, config.HFToken()); err != nil {
+			return err
+		}
 	}
 	if opt.MaxPrice <= 0 {
 		opt.MaxPrice = config.DefaultMaxPrice
@@ -502,8 +512,14 @@ func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
 		}
 	}
 	fmt.Fprintf(rt.out(), "health:    ok\n")
-	if err := Warmup(baseURL, apiKey, servedName(m)); err != nil {
-		fmt.Fprintf(rt.err(), "warning: warmup: %v\n", err)
+	if err := ConfirmReady(baseURL, apiKey, servedName(m)); err != nil {
+		if lease.interrupted.Load() {
+			return rt.finishInterrupt(lease)
+		}
+		if derr := destroy("completion not ready"); derr != nil {
+			return derr
+		}
+		return err
 	}
 	if err := ToolCallCheck(baseURL, apiKey, servedName(m)); err != nil {
 		fmt.Fprintf(rt.err(), "warning: %v\n", err)
@@ -1155,7 +1171,7 @@ func (rt *Runtime) DownID(all bool, wantID int64) error {
 	if len(ids) == 0 {
 		fmt.Fprintf(rt.out(), "nothing to destroy\n")
 		_ = Clear()
-		return envfile.RemoveEndpoint(".env")
+		return nil
 	}
 	for _, id := range ids {
 		fmt.Fprintf(rt.out(), "destroying %d\n", id)

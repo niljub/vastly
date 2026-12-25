@@ -41,10 +41,65 @@ func WaitModelsOnce(baseURL, apiKey string) error {
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	_ = resp.Body.Close()
-	if resp.StatusCode == 200 && bytes.Contains(body, []byte(`"data"`)) {
+	if resp.StatusCode == 200 && modelsReady(body) {
 		return nil
 	}
 	return fmt.Errorf("health HTTP %d", resp.StatusCode)
+}
+
+func modelsReady(body []byte) bool {
+	var wrap struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &wrap); err != nil {
+		return false
+	}
+	return len(wrap.Data) > 0
+}
+
+func ConfirmReady(baseURL, apiKey, model string) error {
+	if err := WaitModelsOnce(baseURL, apiKey); err != nil {
+		return err
+	}
+	return completionReady(baseURL, apiKey, model)
+}
+
+func completionReady(baseURL, apiKey, model string) error {
+	url := strings.TrimRight(baseURL, "/")
+	if !strings.HasSuffix(url, "/v1") {
+		url += "/v1"
+	}
+	payload := map[string]any{
+		"model": model,
+		"messages": []map[string]string{
+			{"role": "user", "content": "Reply with the word pong."},
+		},
+		"max_tokens": 8,
+	}
+	b, _ := json.Marshal(payload)
+	req, err := http.NewRequest(http.MethodPost, url+"/chat/completions", bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 90 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("completion HTTP %d", resp.StatusCode)
+	}
+	var wrap struct {
+		Choices []json.RawMessage `json:"choices"`
+	}
+	if err := json.Unmarshal(body, &wrap); err != nil || len(wrap.Choices) == 0 {
+		return fmt.Errorf("completion returned no choices")
+	}
+	return nil
 }
 
 func Warmup(baseURL, apiKey, model string) error {
