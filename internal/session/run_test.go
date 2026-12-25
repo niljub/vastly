@@ -66,6 +66,108 @@ func TestUpTeardownOnStartFailure(t *testing.T) {
 	}
 }
 
+func TestUpRetriesNextOfferOnCreate400(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	creates := map[int64]int{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/bundles/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(vast.SearchResponse{Offers: []vast.Offer{
+			{ID: 7, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: 0.42, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900, MachineID: 70, HostID: 700},
+			{ID: 9, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: 0.50, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900, MachineID: 90, HostID: 900},
+		}})
+	})
+	mux.HandleFunc("/api/v0/ssh/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode([]map[string]string{})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+	})
+	mux.HandleFunc("/api/v0/asks/7/", func(w http.ResponseWriter, r *http.Request) {
+		creates[7]++
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"msg":"offer 7 is no longer available"}`))
+	})
+	mux.HandleFunc("/api/v0/asks/9/", func(w http.ResponseWriter, r *http.Request) {
+		creates[9]++
+		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 55})
+	})
+	destroyed := false
+	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			destroyed = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+			return
+		}
+		if destroyed {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"instances": vast.Instance{ID: 55, Label: "vastly-test", ActualStatus: "exited", DPHTotal: 0.50},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	var out bytes.Buffer
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: &out, Stderr: &out, Stdin: strings.NewReader("y\n")}
+	m, _ := catalog.Lookup("qwen2.5-coder-7b")
+	err := rt.Up(UpOptions{
+		Model:      m,
+		MaxPrice:   1.20,
+		Yes:        true,
+		Timeout:    2 * time.Second,
+		EnvPath:    filepath.Join(dir, ".env"),
+		Hold:       false,
+		MaxRetries: 3,
+	})
+	if err == nil {
+		t.Fatal("expected later start failure after retry")
+	}
+	if creates[7] != 1 || creates[9] != 1 {
+		t.Fatalf("creates=%v output=%s err=%v", creates, out.String(), err)
+	}
+	if !strings.Contains(out.String(), "no longer available") || !strings.Contains(out.String(), "retry 2/3") {
+		t.Fatalf("missing retry log: %s", out.String())
+	}
+}
+
+func TestUpDoesNotRetryCreateAuthError(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	creates := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/bundles/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(vast.SearchResponse{Offers: []vast.Offer{
+			{ID: 7, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: 0.42, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900},
+		}})
+	})
+	mux.HandleFunc("/api/v0/ssh/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode([]map[string]string{})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+	})
+	mux.HandleFunc("/api/v0/asks/7/", func(w http.ResponseWriter, r *http.Request) {
+		creates++
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"msg":"bad key"}`))
+	})
+	authSrv := httptest.NewServer(mux)
+	defer authSrv.Close()
+	rt := &Runtime{Vast: vast.New(authSrv.URL, "k"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+	m, _ := catalog.Lookup("qwen2.5-coder-7b")
+	err := rt.Up(UpOptions{Model: m, MaxPrice: 1.20, Yes: true, Timeout: 2 * time.Second, EnvPath: filepath.Join(dir, ".env")})
+	if err == nil || !vast.IsAuthError(err) {
+		t.Fatalf("expected auth error, got %v", err)
+	}
+	if creates != 1 {
+		t.Fatalf("auth failure retried: creates=%d", creates)
+	}
+}
+
 func TestDownAllDestroysLabeled(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("VASTLY_CONFIG_DIR", dir)

@@ -3,6 +3,7 @@ package vast
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -243,8 +244,89 @@ func IsGone(err error) bool {
 	if err == nil {
 		return false
 	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound {
+		return true
+	}
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "http 404") || strings.Contains(s, "not found") || strings.Contains(s, "not_found")
+}
+
+// HTTPError is a Vast API failure. The message includes status and response
+// text, never the API key.
+type HTTPError struct {
+	Status int
+	Msg    string
+}
+
+func (e *HTTPError) Error() string {
+	if e == nil {
+		return "vast.ai HTTP error"
+	}
+	if e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden {
+		if e.Msg != "" {
+			return fmt.Sprintf("vast.ai authentication failed: HTTP %d: %s", e.Status, e.Msg)
+		}
+		return "vast.ai authentication failed"
+	}
+	if e.Msg != "" {
+		return fmt.Sprintf("vast.ai HTTP %d: %s", e.Status, e.Msg)
+	}
+	return fmt.Sprintf("vast.ai HTTP %d", e.Status)
+}
+
+func IsAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Status == http.StatusUnauthorized || httpErr.Status == http.StatusForbidden
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "authentication failed")
+}
+
+// IsCreateRetryable reports an offer-specific create failure that should skip
+// this offer and try the next one. Auth errors are not retryable.
+func IsCreateRetryable(err error) bool {
+	if err == nil || IsAuthError(err) {
+		return false
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Status >= 400 && httpErr.Status < 500
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "vast create failed")
+}
+
+func redactSecret(s, secret string) string {
+	if secret == "" || s == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, secret, "[redacted]")
+}
+
+func vastResponseMsg(raw []byte) string {
+	var wrap struct {
+		Msg    string `json:"msg"`
+		Error  string `json:"error"`
+		Detail string `json:"detail"`
+	}
+	if json.Unmarshal(raw, &wrap) == nil {
+		switch {
+		case strings.TrimSpace(wrap.Msg) != "":
+			return strings.TrimSpace(wrap.Msg)
+		case strings.TrimSpace(wrap.Error) != "":
+			return strings.TrimSpace(wrap.Error)
+		case strings.TrimSpace(wrap.Detail) != "":
+			return strings.TrimSpace(wrap.Detail)
+		}
+	}
+	s := strings.TrimSpace(string(raw))
+	if len(s) > 300 {
+		s = s[:300]
+	}
+	return s
 }
 
 func (c *Client) FetchLogs(id int64) (string, error) {
@@ -359,11 +441,9 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("vast.ai authentication failed")
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("vast.ai HTTP %d", resp.StatusCode)
+		msg := redactSecret(vastResponseMsg(raw), c.APIKey)
+		return nil, &HTTPError{Status: resp.StatusCode, Msg: msg}
 	}
 	return raw, nil
 }

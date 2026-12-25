@@ -64,3 +64,53 @@ func TestSearchCreateDestroy(t *testing.T) {
 		t.Fatal("destroy not called")
 	}
 }
+
+func TestCreateHTTPErrorIncludesBodyNotKey(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/asks/64589501/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Authorization"), "secret-key") == false {
+			t.Fatal("missing auth")
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"success":false,"error":"invalid_args","msg":"offer 64589501 is no longer available"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := New(srv.URL, "secret-key")
+	_, err := c.CreateInstance(64589501, CreateRequest{Image: "img", Label: "vastly-abcd"})
+	if err == nil {
+		t.Fatal("expected create error")
+	}
+	if !strings.Contains(err.Error(), "HTTP 400") || !strings.Contains(err.Error(), "no longer available") {
+		t.Fatalf("error missing status/body: %v", err)
+	}
+	if strings.Contains(err.Error(), "secret-key") {
+		t.Fatal("api key leaked in error")
+	}
+	if !IsCreateRetryable(err) || IsAuthError(err) {
+		t.Fatalf("400 should be offer-retryable: %v", err)
+	}
+}
+
+func TestCreateAuthErrorIsNotRetryable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"msg":"invalid api key secret-key"}`))
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "secret-key")
+	_, err := c.CreateInstance(1, CreateRequest{Image: "img"})
+	if err == nil {
+		t.Fatal("expected auth error")
+	}
+	if !IsAuthError(err) || IsCreateRetryable(err) {
+		t.Fatalf("auth error should not retry: %v", err)
+	}
+	if strings.Contains(err.Error(), "secret-key") {
+		t.Fatal("api key leaked in auth error")
+	}
+	if !strings.Contains(err.Error(), "authentication failed") {
+		t.Fatalf("%v", err)
+	}
+}

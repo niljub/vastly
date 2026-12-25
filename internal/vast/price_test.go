@@ -125,6 +125,40 @@ func TestFatalLog(t *testing.T) {
 	}
 }
 
+func TestFatalLogOOMSignatures(t *testing.T) {
+	headroom := "WARNING 12-25 14:00:00 [gpu_memory_utilization] vLLM's own use needs no headroom below 1.0"
+	if hit := FatalLog(headroom); hit != "" {
+		t.Fatalf("headroom warning matched %q", hit)
+	}
+	if FatalLog("Application startup complete.") != "" {
+		t.Fatal("startup complete should not be fatal")
+	}
+	reals := []string{
+		"CUDA out of memory. Tried to allocate 2.00 GiB",
+		"torch.OutOfMemoryError: CUDA out of memory",
+		"OutOfMemoryError: unable to allocate",
+		"cudaErrorMemoryAllocation",
+		"cudaErrorMemoryAllocation: out of memory",
+		"RuntimeError: failed to allocate 1024 bytes",
+		"GPU OOM while loading weights",
+		"process killed: OOM",
+	}
+	for _, line := range reals {
+		if FatalLog(line) == "" {
+			t.Fatalf("expected fatal OOM for %q", line)
+		}
+	}
+	if FatalLog("zoom connected") != "" {
+		t.Fatal("oom substring inside another word should not match")
+	}
+	if FatalLog("RuntimeError: CUDA error") == "" {
+		t.Fatal("expected RuntimeError to stay fatal")
+	}
+	if FatalLog("not a runtimeerrorish token") != "" {
+		t.Fatal("runtimeerror substring inside another word should not match")
+	}
+}
+
 func TestSummarizeEmpty(t *testing.T) {
 	pr := SummarizePrices(nil, 0)
 	if pr.Count != 0 {

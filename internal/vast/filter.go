@@ -2,6 +2,7 @@ package vast
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ type Filter struct {
 	DatacenterOnly  bool
 	ExcludeMachines map[int64]bool
 	ExcludeHosts    map[int64]bool
+	ExcludeOffers   map[int64]bool
 }
 
 func DefaultFilter(backend string) Filter {
@@ -92,7 +94,7 @@ func FilterOffers(offers []Offer, f Filter) []Offer {
 		if f.DatacenterOnly && !o.IsDatacenter() {
 			continue
 		}
-		if f.ExcludeMachines[o.MachineID] || f.ExcludeHosts[o.HostID] {
+		if f.ExcludeOffers[o.ID] || f.ExcludeMachines[o.MachineID] || f.ExcludeHosts[o.HostID] {
 			continue
 		}
 		out = append(out, o)
@@ -289,24 +291,29 @@ func sortFloats(a []float64) {
 
 var fatalNeedles = []string{
 	"engine core initialization failed",
-	"runtimeerror",
 	"cuda capability",
 	"no kernel image is available",
 	"out of memory",
-	"cuda out of memory",
-	"oom",
+	"outofmemoryerror",
+	"cudaerrormemoryallocation",
+	"failed to allocate",
 	"illegal memory access",
 	"failed to load model",
 	"unknown model architecture",
 	"no space left on device",
-	"enospc",
 	"disk quota exceeded",
 }
+
+var (
+	runtimeErrorRE = regexp.MustCompile(`(?i)\bruntimeerror\b`)
+	oomWordRE      = regexp.MustCompile(`(?i)\boom\b`)
+	enospcWordRE   = regexp.MustCompile(`(?i)\benospc\b`)
+)
 
 func IsNoSpace(text string) bool {
 	low := strings.ToLower(text)
 	return strings.Contains(low, "no space left on device") ||
-		strings.Contains(low, "enospc") ||
+		enospcWordRE.MatchString(text) ||
 		strings.Contains(low, "disk quota exceeded")
 }
 
@@ -316,6 +323,15 @@ func FatalLog(text string) string {
 		if strings.Contains(low, n) {
 			return n
 		}
+	}
+	if runtimeErrorRE.MatchString(text) {
+		return "runtimeerror"
+	}
+	if oomWordRE.MatchString(text) {
+		return "oom"
+	}
+	if enospcWordRE.MatchString(text) {
+		return "enospc"
 	}
 	return ""
 }

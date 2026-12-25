@@ -263,6 +263,13 @@ func (rt *Runtime) Up(opt UpOptions) error {
 
 	id, err := rt.Vast.CreateInstance(offer.ID, req)
 	if err != nil {
+		if vast.IsAuthError(err) {
+			return err
+		}
+		if vast.IsCreateRetryable(err) {
+			fmt.Fprintf(rt.out(), "offer %d create failed: %v\n", offer.ID, err)
+			return rt.retryNextHost(opt, f, offer, err.Error(), 0)
+		}
 		return err
 	}
 	fmt.Fprintf(rt.out(), "instance:  %d (%s)\n", id, label)
@@ -511,7 +518,11 @@ func (rt *Runtime) retryNextHost(opt UpOptions, f vast.Filter, offer vast.Offer,
 	if next >= opt.MaxRetries {
 		return fmt.Errorf("%s after %d hosts", reason, opt.MaxRetries)
 	}
-	fmt.Fprintf(rt.out(), "host machine %d %s; measured %.1f MB/s; retry %d/%d with the next offer\n", offer.MachineID, reason, mbps, next+1, opt.MaxRetries)
+	if mbps > 0 {
+		fmt.Fprintf(rt.out(), "host machine %d %s; measured %.1f MB/s; retry %d/%d with the next offer\n", offer.MachineID, reason, mbps, next+1, opt.MaxRetries)
+	} else {
+		fmt.Fprintf(rt.out(), "offer %d skipped: %s; retry %d/%d with the next offer\n", offer.ID, reason, next+1, opt.MaxRetries)
+	}
 	retry := opt
 	retry.Yes = true
 	retry.Attempt = next
@@ -521,6 +532,12 @@ func (rt *Runtime) retryNextHost(opt UpOptions, f vast.Filter, offer vast.Offer,
 	}
 	if retry.Filter.ExcludeHosts == nil {
 		retry.Filter.ExcludeHosts = map[int64]bool{}
+	}
+	if retry.Filter.ExcludeOffers == nil {
+		retry.Filter.ExcludeOffers = map[int64]bool{}
+	}
+	if offer.ID != 0 {
+		retry.Filter.ExcludeOffers[offer.ID] = true
 	}
 	if offer.MachineID != 0 {
 		retry.Filter.ExcludeMachines[offer.MachineID] = true
