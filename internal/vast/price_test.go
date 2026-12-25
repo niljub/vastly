@@ -96,6 +96,21 @@ func TestDownloadETA(t *testing.T) {
 	}
 }
 
+func TestOfferBelowExactVRAMBoundaryIsRejected(t *testing.T) {
+	f := DefaultFilter("llamacpp")
+	f.MinVRAMMB = 1000
+	f.MaxPrice = 1.20
+	f.DiskGB = 32
+	fitOffer := goodOffer(1, "RTX 4090", 0.40, 20, 800, 1000, 890)
+	fitOffer.GPURAM, fitOffer.GPUTotalRAM = 1000, 1000
+	short := goodOffer(2, "RTX 4090", 0.40, 20, 800, 1000, 890)
+	short.GPURAM, short.GPUTotalRAM = 999, 999
+	fit := FilterOffers([]Offer{fitOffer, short}, f)
+	if len(fit) != 1 || fit[0].ID != 1 {
+		t.Fatalf("%+v", fit)
+	}
+}
+
 func TestFilterRejectsSparseAndUnrentable(t *testing.T) {
 	f := DefaultFilter("llamacpp")
 	f.MinVRAMMB = 1000

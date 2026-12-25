@@ -27,6 +27,21 @@ func TestGGUFEstimateUsesFileSize(t *testing.T) {
 	}
 }
 
+func TestMixedWeightsRejectEightGiBAndHonorBoundary(t *testing.T) {
+	weights := int64(9_800_000_000)
+	est := FromGGUF(weights, 0, 0, 0, 8192)
+	if est.WeightBytes != weights {
+		t.Fatalf("weights=%d", est.WeightBytes)
+	}
+	if est.TotalMB <= 8192 {
+		t.Fatalf("9.8 GB plus overhead must exceed 8 GiB, got %d MB", est.TotalMB)
+	}
+	exact := FromGGUF(weights, 1, 1, 1, 1)
+	if exact.TotalMB < 1 {
+		t.Fatal(exact.TotalMB)
+	}
+}
+
 func TestDTypeBytes(t *testing.T) {
 	if DTypeBytes("BF16") != 2 || DTypeBytes("F32") != 4 || DTypeBytes("FP8") != 1 {
 		t.Fatal("dtype sizes")
