@@ -72,6 +72,14 @@ GGUF repos use the official `ghcr.io/ggml-org/llama.cpp:server-cuda` image. Safe
 - vastly never writes client config files. Connectors pass environment variables only.
 - The Vast API key is never logged.
 
+## Security scans
+
+Supported build toolchain is Go 1.26. CI runs `govulncheck ./...` on source and fails on reachable findings.
+
+`govulncheck` on an unstripped binary uses symbol information and can report zero affected symbols when the vulnerable package is not linked into a called path. A stripped release binary (`-ldflags "-s -w"`) has no symbol table, so the same scan falls back to module-level reporting and may flag an advisory such as `GO-2026-5932` even when the unstripped build shows no affected symbols. Treat a stripped-binary module finding as needing review against the unstripped scan and source scan. It is not by itself proof of an exploitable path.
+
+Price ranking uses the conservative host estimate documented above. `--min-inet-down` filters offers before ranking. `--min-real-down` applies only while `up` measures a download.
+
 ## License
 
 MIT

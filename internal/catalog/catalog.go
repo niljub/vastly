@@ -158,6 +158,20 @@ func LookupSpec(name, quant string) (Model, error) {
 	}
 	want := strings.ToLower(strings.TrimSpace(name))
 	quant = strings.TrimSpace(quant)
+	if strings.Contains(want, "/") {
+		var repoMatches []Model
+		for _, m := range all {
+			if strings.ToLower(m.Repo) == want && (quant == "" || strings.EqualFold(m.Quant, quant)) {
+				repoMatches = append(repoMatches, m)
+			}
+		}
+		if len(repoMatches) == 1 {
+			return repoMatches[0], nil
+		}
+		if len(repoMatches) > 1 {
+			return Model{}, fmt.Errorf("repo %s has several entries; pass --quant", name)
+		}
+	}
 	for _, m := range all {
 		if strings.ToLower(m.Name) == want {
 			if quant != "" && m.Quant != "" && !strings.EqualFold(m.Quant, quant) {

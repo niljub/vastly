@@ -30,6 +30,19 @@ func TestLookupExactNameAndRepoQuant(t *testing.T) {
 	}
 }
 
+func TestExactRepoBeatsAlias(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	shipped := Defaults()[2]
+	if err := Add(Model{Name: shipped.Repo, Repo: "org/other", Backend: "vllm", FileBytes: 1, ParamCount: 1}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Lookup(shipped.Repo)
+	if err != nil || got.Repo != shipped.Repo || got.Name != shipped.Name {
+		t.Fatalf("exact repo was redirected: %+v %v", got, err)
+	}
+}
+
 func TestAddRejectsShippedName(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("VASTLY_CONFIG_DIR", dir)
