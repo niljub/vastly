@@ -208,6 +208,9 @@ type UpOptions struct {
 }
 
 func (rt *Runtime) Up(opt UpOptions) error {
+	if err := rt.reconcileRecorded(); err != nil {
+		return err
+	}
 	lease, stop := rt.beginLease()
 	defer stop()
 	for {
@@ -651,8 +654,47 @@ func (rt *Runtime) handleCreateFailure(opt UpOptions, f vast.Filter, offer vast.
 		fmt.Fprintf(rt.out(), "offer %d create failed: %v\n", offer.ID, createErr)
 		return rt.retryNextHost(opt, f, offer, createErr.Error(), 0)
 	}
-	_ = Clear()
-	return createErr
+	fmt.Fprintf(rt.err(), "create outcome is unresolved for label %s; run vastly down or check the Vast console\n", lease.label)
+	return fmt.Errorf("unresolved create for label %s: %v", lease.label, createErr)
+}
+
+func (rt *Runtime) reconcileRecorded() error {
+	st, err := Load()
+	if err != nil {
+		return err
+	}
+	if st == nil || (st.InstanceID == 0 && st.Label == "") {
+		return nil
+	}
+	list, err := rt.Vast.ListInstances()
+	if err != nil {
+		return fmt.Errorf("unresolved rental recorded; inventory is unknown: %v; run vastly down or check the Vast console", err)
+	}
+	var matches []vast.Instance
+	for _, inst := range list {
+		if st.InstanceID != 0 && inst.ID == st.InstanceID {
+			matches = append(matches, inst)
+			continue
+		}
+		if st.InstanceID == 0 && st.Label != "" && inst.Label == st.Label {
+			matches = append(matches, inst)
+		}
+	}
+	if len(matches) == 0 {
+		return Clear()
+	}
+	if len(matches) > 1 {
+		return fmt.Errorf("unresolved rental matches %d instances; run vastly down --all or check the Vast console", len(matches))
+	}
+	id := matches[0].ID
+	fmt.Fprintf(rt.out(), "reconciling recorded instance %d\n", id)
+	if err := rt.Vast.DestroyInstance(id); err != nil && !vast.IsGone(err) {
+		return fmt.Errorf("could not destroy recorded instance %d: %v; run vastly down or check the Vast console", id, err)
+	}
+	if err := rt.verifyGone(id); err != nil {
+		return err
+	}
+	return Clear()
 }
 
 func (rt *Runtime) reconcileLabel(lease *activeLease) error {
@@ -687,8 +729,25 @@ func (rt *Runtime) destroyLease(lease *activeLease, reason string) error {
 	label := lease.label
 	lease.mu.Unlock()
 	if id == 0 {
-		_ = Clear()
-		return nil
+		if label != "" {
+			list, err := rt.Vast.ListInstances()
+			if err != nil {
+				return fmt.Errorf("unresolved create for label %s: inventory unknown: %v", label, err)
+			}
+			for _, inst := range list {
+				if inst.Label == label {
+					lease.setID(inst.ID)
+					id = inst.ID
+					break
+				}
+			}
+			if id == 0 {
+				return fmt.Errorf("unresolved create for label %s: instance not yet visible; recovery record kept", label)
+			}
+		} else {
+			_ = Clear()
+			return nil
+		}
 	}
 	fmt.Fprintf(rt.err(), "destroying instance %d (%s)\n", id, reason)
 	if err := rt.Vast.DestroyInstance(id); err != nil && !vast.IsGone(err) {

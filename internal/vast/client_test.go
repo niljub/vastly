@@ -93,6 +93,28 @@ func TestCreateHTTPErrorIncludesBodyNotKey(t *testing.T) {
 	}
 }
 
+func TestListInstancesRejectsFailedEnvelope(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":false,"instances":[]}`))
+	}))
+	defer srv.Close()
+	_, err := New(srv.URL, "k").ListInstances()
+	if err == nil {
+		t.Fatal("success=false inventory must be unknown, not empty")
+	}
+}
+
+func TestCreateRejectedResponseDoesNotReturnID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"success":false,"new_contract":999,"msg":"rejected"}`))
+	}))
+	defer srv.Close()
+	id, err := New(srv.URL, "k").CreateInstance(1, CreateRequest{Image: "img", Label: "vastly-abcd"})
+	if err == nil || id != 0 {
+		t.Fatalf("rejected create must not return an id, id=%d err=%v", id, err)
+	}
+}
+
 func TestCreateAuthErrorIsNotRetryable(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)

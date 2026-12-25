@@ -152,6 +152,16 @@ func (c *Client) CreateInstance(offerID int64, req CreateRequest) (int64, error)
 	if err := c.doJSON(http.MethodPut, fmt.Sprintf("/api/v0/asks/%d/", offerID), req, &resp); err != nil {
 		return 0, err
 	}
+	if !resp.Success {
+		msg := resp.Msg
+		if msg == "" {
+			msg = resp.Error
+		}
+		if msg == "" {
+			msg = "create rejected"
+		}
+		return 0, fmt.Errorf("vast create rejected: %s", msg)
+	}
 	if resp.NewContract == 0 {
 		msg := resp.Msg
 		if msg == "" {
@@ -224,13 +234,24 @@ func (c *Client) ListInstances() ([]Instance, error) {
 		return nil, err
 	}
 	var wrap struct {
+		Success   *bool       `json:"success"`
 		Instances *[]Instance `json:"instances"`
 	}
 	if err := json.Unmarshal(raw, &wrap); err != nil {
 		return nil, fmt.Errorf("vast instances: malformed response")
 	}
+	if wrap.Success != nil && !*wrap.Success {
+		return nil, fmt.Errorf("vast instances: unsuccessful response")
+	}
 	if wrap.Instances == nil {
 		return nil, fmt.Errorf("vast instances: missing instances list")
+	}
+	seen := map[int64]string{}
+	for _, inst := range *wrap.Instances {
+		if prev, ok := seen[inst.ID]; ok && prev != inst.ActualStatus {
+			return nil, fmt.Errorf("vast instances: conflicting rows for %d", inst.ID)
+		}
+		seen[inst.ID] = inst.ActualStatus
 	}
 	return *wrap.Instances, nil
 }
