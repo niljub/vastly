@@ -6,6 +6,8 @@ builds:
   - id: vastly
     main: ./cmd/vastly
     binary: vastly
+    flags:
+      - -trimpath
     env:
       - CGO_ENABLED=0
     goos:

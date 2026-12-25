@@ -6,11 +6,13 @@ You pick a model. vastly estimates VRAM, shows the live price range, rents only 
 
 ## Install
 
-Download a release binary for your OS from [GitHub Releases](https://github.com/niljub/vastly/releases), or:
+Download a release binary for your OS from [GitHub Releases](https://github.com/niljub/vastly/releases), or install a tagged version:
 
 ```bash
-go install github.com/niljub/vastly/cmd/vastly@latest
+go install github.com/niljub/vastly/cmd/vastly@v1.0.0
 ```
+
+Release builds report the tag as the version. `go install` of a tag reports that module version.
 
 ## Quickstart
 
