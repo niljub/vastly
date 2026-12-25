@@ -15,6 +15,13 @@ func TestHostMemorySkipAndExpiry(t *testing.T) {
 	if !machines[11] || !hosts[22] || measured[11] != 2.0 {
 		t.Fatalf("machines=%v hosts=%v measured=%v", machines, hosts, measured)
 	}
+	if err := SaveHostMeasure(33, 44, 0); err != nil {
+		t.Fatal(err)
+	}
+	machines, hosts, _ = SlowHostIDs(30)
+	if !machines[33] || !hosts[44] {
+		t.Fatalf("stalled host not remembered: machines=%v hosts=%v", machines, hosts)
+	}
 	if err := ClearHosts(); err != nil {
 		t.Fatal(err)
 	}

@@ -164,6 +164,9 @@ type UpOptions struct {
 	MaxDownloadETA  time.Duration
 	MaxRetries      int
 	Attempt         int
+	Verbose         bool
+	PullStall       time.Duration
+	PullTimeout     time.Duration
 }
 
 func (rt *Runtime) Up(opt UpOptions) error {
@@ -298,8 +301,15 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	}()
 
 	deadline := time.Now().Add(opt.Timeout)
-	inst, err := rt.waitRunning(id, deadline)
+	stall := NewStallWatch(opt.PullStall, opt.PullTimeout)
+	inst, err := rt.waitRunning(id, deadline, stall, opt.Verbose)
 	if err != nil {
+		var stalled pullStallError
+		if errors.As(err, &stalled) {
+			_ = SaveHostMeasure(offer.MachineID, offer.HostID, 0)
+			destroy("image pull stalled")
+			return rt.retryNextHost(opt, f, offer, stalled.Error(), 0)
+		}
 		destroy("failed to start")
 		return err
 	}
@@ -366,33 +376,18 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	if maxETA <= 0 {
 		maxETA = 25 * time.Minute
 	}
-	if err := rt.waitHealthy(id, baseURL, apiKey, deadline, m, sshForProgress, minMBps, maxETA); err != nil {
+	if err := rt.waitHealthy(id, baseURL, apiKey, deadline, m, sshForProgress, minMBps, maxETA, stall, opt.Verbose); err != nil {
 		var slow slowDownloadError
 		if errors.As(err, &slow) {
 			_ = SaveHostMeasure(offer.MachineID, offer.HostID, slow.MBps)
 			destroy("slow download")
-			next := opt.Attempt + 1
-			if next >= opt.MaxRetries {
-				return fmt.Errorf("download stayed below %.0f MB/s after %d hosts", minMBps, opt.MaxRetries)
-			}
-			fmt.Fprintf(rt.out(), "host machine %d measured %.1f MB/s; retry %d/%d with the next offer\n", offer.MachineID, slow.MBps, next+1, opt.MaxRetries)
-			retry := opt
-			retry.Yes = true
-			retry.Attempt = next
-			retry.Filter = f
-			if retry.Filter.ExcludeMachines == nil {
-				retry.Filter.ExcludeMachines = map[int64]bool{}
-			}
-			if retry.Filter.ExcludeHosts == nil {
-				retry.Filter.ExcludeHosts = map[int64]bool{}
-			}
-			if offer.MachineID != 0 {
-				retry.Filter.ExcludeMachines[offer.MachineID] = true
-			}
-			if offer.HostID != 0 {
-				retry.Filter.ExcludeHosts[offer.HostID] = true
-			}
-			return rt.Up(retry)
+			return rt.retryNextHost(opt, f, offer, slow.Error(), slow.MBps)
+		}
+		var stalled pullStallError
+		if errors.As(err, &stalled) {
+			_ = SaveHostMeasure(offer.MachineID, offer.HostID, 0)
+			destroy("image pull stalled")
+			return rt.retryNextHost(opt, f, offer, stalled.Error(), 0)
 		}
 		destroy("health check failed")
 		return err
@@ -488,35 +483,110 @@ func servedName(m catalog.Model) string {
 }
 
 type slowDownloadError struct {
-	MBps float64
+	MBps   float64
+	Reason string
 }
 
 func (e slowDownloadError) Error() string {
+	if e.Reason != "" {
+		return fmt.Sprintf("download too slow: %s", e.Reason)
+	}
 	return fmt.Sprintf("download too slow: %.1f MB/s", e.MBps)
 }
 
-func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.Time, m catalog.Model, client *ssh.Client, minMBps float64, maxETA time.Duration) error {
+type pullStallError struct {
+	Reason string
+	Status string
+}
+
+func (e pullStallError) Error() string {
+	if e.Reason == "" {
+		return "image pull stalled"
+	}
+	return e.Reason
+}
+
+func (rt *Runtime) retryNextHost(opt UpOptions, f vast.Filter, offer vast.Offer, reason string, mbps float64) error {
+	next := opt.Attempt + 1
+	if next >= opt.MaxRetries {
+		return fmt.Errorf("%s after %d hosts", reason, opt.MaxRetries)
+	}
+	fmt.Fprintf(rt.out(), "host machine %d %s; measured %.1f MB/s; retry %d/%d with the next offer\n", offer.MachineID, reason, mbps, next+1, opt.MaxRetries)
+	retry := opt
+	retry.Yes = true
+	retry.Attempt = next
+	retry.Filter = f
+	if retry.Filter.ExcludeMachines == nil {
+		retry.Filter.ExcludeMachines = map[int64]bool{}
+	}
+	if retry.Filter.ExcludeHosts == nil {
+		retry.Filter.ExcludeHosts = map[int64]bool{}
+	}
+	if offer.MachineID != 0 {
+		retry.Filter.ExcludeMachines[offer.MachineID] = true
+	}
+	if offer.HostID != 0 {
+		retry.Filter.ExcludeHosts[offer.HostID] = true
+	}
+	return rt.Up(retry)
+}
+
+func (rt *Runtime) showPull(prog *progressPrinter, inst *vast.Instance, verbose bool) {
+	if inst == nil {
+		return
+	}
+	prog.line(pullPhase(inst.ActualStatus, inst.StatusMsg), false)
+	if verbose {
+		raw := strings.TrimSpace(ansiRE.ReplaceAllString(inst.StatusMsg, ""))
+		if raw != "" {
+			prog.done()
+			fmt.Fprintln(rt.out(), raw)
+		}
+	}
+}
+
+func (rt *Runtime) dumpPullFailure(id int64, inst *vast.Instance) {
+	if inst != nil {
+		raw := strings.TrimSpace(inst.StatusMsg)
+		if raw != "" {
+			fmt.Fprintf(rt.err(), "last status: %s\n", raw)
+		}
+	}
+	logs, err := rt.Vast.FetchLogs(id)
+	if err != nil || strings.TrimSpace(logs) == "" {
+		return
+	}
+	fmt.Fprintf(rt.err(), "container logs:\n%s\n", strings.TrimSpace(logs))
+}
+
+func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.Time, m catalog.Model, client *ssh.Client, minMBps float64, maxETA time.Duration, stall *StallWatch, verbose bool) error {
 	clientWait := 3 * time.Second
 	var last error
+	var lastInst *vast.Instance
 	prog := newProgressPrinter(rt.out())
 	defer prog.done()
 	total := catalog.DownloadBytes(m)
-	var prevBytes int64
-	var prevAt time.Time
-	tracker := NewSpeedTracker()
+	tracker := NewSpeedTrackerFor(total)
 	duFailed := false
 	loading := false
 	for time.Now().Before(deadline) {
 		if inst, err := rt.Vast.GetInstance(id); err == nil {
+			lastInst = inst
 			if fatal := rt.fatalFromInstance(inst); fatal != "" {
+				rt.dumpPullFailure(id, inst)
 				return fatalInstanceError(fatal)
 			}
 			st := strings.ToLower(inst.ActualStatus)
 			if st == "exited" || st == "unknown" || st == "offline" {
+				rt.dumpPullFailure(id, inst)
 				return fmt.Errorf("instance entered status %s", inst.ActualStatus)
 			}
 			if st != "running" {
-				prog.line(pullPhase(inst.ActualStatus, inst.StatusMsg), false)
+				rt.showPull(prog, inst, verbose)
+				if stalled, reason := stall.Observe(time.Now(), inst.ActualStatus, inst.StatusMsg); stalled {
+					rt.dumpPullFailure(id, inst)
+					return pullStallError{Reason: reason, Status: inst.StatusMsg}
+				}
 			}
 		}
 		if err := probeModels(baseURL, apiKey); err == nil {
@@ -535,28 +605,25 @@ func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.T
 				prog.line("download progress unavailable; waiting for /v1/models", true)
 			} else {
 				now := time.Now()
-				speed := 0.0
-				if !prevAt.IsZero() && n >= prevBytes {
-					dt := now.Sub(prevAt).Seconds()
-					if dt > 0 {
-						speed = float64(n-prevBytes) / dt
-					}
+				shown := tracker.Observe(now, n)
+				if trip, mbps, reason := tracker.Decision(now, minMBps, maxETA); trip {
+					fmt.Fprintf(rt.out(), "download speed %.1f MB/s: %s\n", mbps, reason)
+					return slowDownloadError{MBps: mbps, Reason: reason}
 				}
-				prevBytes, prevAt = n, now
-				tracker.Observe(now, n)
-				if slow, mbps := tracker.Slow(minMBps, maxETA, total-n); slow {
-					return slowDownloadError{MBps: mbps}
-				}
-				if n+50_000_000 >= total { // within 50 MB of the catalog size
+				if shown+50_000_000 >= total { // within 50 MB of the catalog size
 					loading = true
 					prog.line("loading into GPU", false)
 				} else {
+					speed := 0.0
 					var eta time.Duration
-					if speed > 0 {
-						remain := float64(total-n) / speed
-						eta = time.Duration(remain * float64(time.Second))
+					if mbps, ok := tracker.WindowMBps(); ok {
+						speed = mbps * 1_000_000
+						if speed > 0 && total > shown {
+							remain := float64(total-shown) / speed
+							eta = time.Duration(remain * float64(time.Second))
+						}
 					}
-					prog.line(FormatProgress("download", n, total, speed, eta), false)
+					prog.line(FormatProgress("download", shown, total, speed, eta), false)
 				}
 			}
 		} else if loading || client == nil || duFailed {
@@ -564,6 +631,7 @@ func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.T
 		}
 		time.Sleep(clientWait)
 	}
+	rt.dumpPullFailure(id, lastInst)
 	if last == nil {
 		last = fmt.Errorf("health timeout")
 	}
@@ -601,16 +669,19 @@ func probeModels(baseURL, apiKey string) error {
 	return WaitModelsOnce(baseURL, apiKey)
 }
 
-func (rt *Runtime) waitRunning(id int64, deadline time.Time) (*vast.Instance, error) {
+func (rt *Runtime) waitRunning(id int64, deadline time.Time, stall *StallWatch, verbose bool) (*vast.Instance, error) {
 	prog := newProgressPrinter(rt.out())
 	defer prog.done()
+	var lastInst *vast.Instance
 	for time.Now().Before(deadline) {
 		inst, err := rt.Vast.GetInstance(id)
 		if err != nil {
 			time.Sleep(5 * time.Second)
 			continue
 		}
+		lastInst = inst
 		if fatal := rt.fatalFromInstance(inst); fatal != "" {
+			rt.dumpPullFailure(id, inst)
 			return nil, fatalInstanceError(fatal)
 		}
 		st := strings.ToLower(inst.ActualStatus)
@@ -619,11 +690,17 @@ func (rt *Runtime) waitRunning(id int64, deadline time.Time) (*vast.Instance, er
 			prog.line("image: running", true)
 			return inst, nil
 		case "exited", "unknown", "offline":
+			rt.dumpPullFailure(id, inst)
 			return nil, fmt.Errorf("instance entered status %s", inst.ActualStatus)
 		}
-		prog.line(pullPhase(inst.ActualStatus, inst.StatusMsg), false)
+		rt.showPull(prog, inst, verbose)
+		if stalled, reason := stall.Observe(time.Now(), inst.ActualStatus, inst.StatusMsg); stalled {
+			rt.dumpPullFailure(id, inst)
+			return nil, pullStallError{Reason: reason, Status: inst.StatusMsg}
+		}
 		time.Sleep(5 * time.Second)
 	}
+	rt.dumpPullFailure(id, lastInst)
 	return nil, fmt.Errorf("timed out waiting for instance %d", id)
 }
 

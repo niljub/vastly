@@ -339,6 +339,9 @@ func upCmd() *cobra.Command {
 	var timeout time.Duration
 	var flags offerFlags
 	var disk int
+	var verbose bool
+	var pullStall time.Duration
+	var pullTimeout time.Duration
 	cmd := &cobra.Command{
 		Use:   "up <model>",
 		Short: "Rent a GPU, serve the model, write .env, keep the tunnel open",
@@ -375,6 +378,9 @@ func upCmd() *cobra.Command {
 				Filter:          flags.filter(be, maxPrice),
 				DiskGB:          disk,
 				MinRealDownMBps: flags.minRealDown,
+				Verbose:         verbose,
+				PullStall:       pullStall,
+				PullTimeout:     pullTimeout,
 			})
 		},
 	}
@@ -386,6 +392,9 @@ func upCmd() *cobra.Command {
 	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "give up and destroy if the endpoint is not ready")
 	cmd.Flags().IntVar(&disk, "disk", 0, "requested disk size in GB (0 = automatic)")
 	cmd.Flags().Float64Var(&flags.minRealDown, "min-real-down", 30, "minimum measured download speed in MB/s before switching hosts")
+	cmd.Flags().BoolVar(&verbose, "verbose", false, "show raw image-pull and container status output")
+	cmd.Flags().DurationVar(&pullStall, "pull-stall", 7*time.Minute, "switch hosts if image status stops changing for this long")
+	cmd.Flags().DurationVar(&pullTimeout, "pull-timeout", 12*time.Minute, "switch hosts if the image pull lasts longer than this")
 	addOfferFlags(cmd, &flags)
 	return cmd
 }
@@ -404,7 +413,11 @@ func hostsCmd() *cobra.Command {
 				return nil
 			}
 			for _, h := range recs {
-				fmt.Printf("machine %d  host %d  %.1f MB/s  %s\n", h.MachineID, h.HostID, h.MBps, h.MeasuredAt.Format(time.RFC3339))
+				speed := fmt.Sprintf("%.1f MB/s", h.MBps)
+				if h.MBps <= 0 {
+					speed = "stalled"
+				}
+				fmt.Printf("machine %d  host %d  %s  %s\n", h.MachineID, h.HostID, speed, h.MeasuredAt.Format(time.RFC3339))
 			}
 			return nil
 		},

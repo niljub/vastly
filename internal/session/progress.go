@@ -160,7 +160,10 @@ func pullPhase(status, msg string) string {
 	if status == "" {
 		return "image: starting"
 	}
-	return "image: " + status
+	if phase := cleanPullMsg(status); phase != "" {
+		return "image: " + phase
+	}
+	return "image: starting"
 }
 
 func cleanPullMsg(msg string) string {
@@ -169,16 +172,39 @@ func cleanPullMsg(msg string) string {
 	if msg == "" {
 		return ""
 	}
+	best := ""
+	for _, raw := range strings.Split(strings.ReplaceAll(msg, "\r", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if phase := classifyPullLine(line); phase != "" {
+			best = phase
+		}
+	}
+	if best != "" {
+		return best
+	}
 	line := msg
 	if i := strings.IndexAny(msg, "\r\n"); i >= 0 {
 		line = strings.TrimSpace(msg[:i])
 	}
+	if noisyPullLine(strings.ToLower(line)) {
+		return "preparing container"
+	}
+	if simplePullStatus(line) {
+		return line
+	}
+	return "starting"
+}
+
+func classifyPullLine(line string) string {
 	low := strings.ToLower(line)
 	switch {
-	case strings.Contains(low, "generating locales") || strings.Contains(low, "apt") || strings.Contains(low, "debconf") || strings.Contains(low, "dpkg") || strings.HasPrefix(low, "get:"):
-		return "preparing container"
-	case strings.Contains(low, "docker") && strings.Contains(low, "#"):
+	case dockerBuildLine(low):
 		return "building"
+	case noisyPullLine(low):
+		return "preparing container"
 	case strings.Contains(low, "pull complete") || strings.Contains(low, "download complete"):
 		return "pulling layers"
 	case strings.Contains(low, "pull") || strings.Contains(low, "download") || strings.Contains(low, "extract") || strings.Contains(low, "waiting"):
@@ -187,10 +213,48 @@ func cleanPullMsg(msg string) string {
 		}
 		return "pulling"
 	}
-	if len(line) > 48 {
-		line = line[:48]
+	return ""
+}
+
+func dockerBuildLine(low string) bool {
+	if strings.Contains(low, "docker") && strings.Contains(low, "#") {
+		return true
 	}
-	return line
+	if strings.HasPrefix(low, "#") && strings.Contains(low, "[") {
+		return true
+	}
+	return strings.Contains(low, "docker build")
+}
+
+func noisyPullLine(low string) bool {
+	switch {
+	case strings.HasPrefix(low, "get:"), strings.HasPrefix(low, "hit:"), strings.HasPrefix(low, "ign:"), strings.HasPrefix(low, "fetched "):
+		return true
+	case strings.HasPrefix(low, "setting up "), strings.HasPrefix(low, "unpacking "), strings.HasPrefix(low, "preparing to unpack"):
+		return true
+	case strings.HasPrefix(low, "selecting previously"), strings.HasPrefix(low, "processing triggers"):
+		return true
+	case strings.Contains(low, "generating locales"), strings.Contains(low, "reading package"):
+		return true
+	case strings.Contains(low, "building dependency"), strings.Contains(low, "reading state"):
+		return true
+	case strings.Contains(low, "apt"), strings.Contains(low, "dpkg"), strings.Contains(low, "debconf"):
+		return true
+	}
+	return false
+}
+
+func simplePullStatus(line string) bool {
+	if line == "" || len(line) > 32 {
+		return false
+	}
+	for _, r := range line {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == ' ' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func parseLayerCount(line string) (int, int, bool) {
@@ -212,26 +276,64 @@ type speedSample struct {
 	bytes int64
 }
 
-// SpeedTracker ignores ramp-up before the first bytes, then judges speed on a
-// sliding window and requires several slow samples before declaring failure.
+const (
+	defaultSpeedGrace  = 120 * time.Second
+	defaultSpeedWindow = 90 * time.Second
+	defaultSpeedEval   = 45 * time.Second
+	defaultSpeedNeed   = 3
+	nearlyDonePercent  = 70
+	shortRemainETA     = 3 * time.Minute
+)
+
+// SpeedTracker judges download speed from a monotonic high-water mark so
+// temporary byte-count dips never look like negative progress. The first
+// judgment waits for a grace period after bytes start flowing, then uses a
+// long sliding window and requires several consecutive slow windows.
 type SpeedTracker struct {
-	samples  []speedSample
-	slowHits int
-	window   time.Duration
-	needSlow int
-	started  bool
+	samples   []speedSample
+	highWater int64
+	total     int64
+	slowHits  int
+	window    time.Duration
+	grace     time.Duration
+	evalEvery time.Duration
+	needSlow  int
+	started   bool
+	startedAt time.Time
+	lastEval  time.Time
+	lastMBps  float64
+	lastWhy   string
 }
 
-func NewSpeedTracker() *SpeedTracker {
-	return &SpeedTracker{window: 40 * time.Second, needSlow: 3}
-}
-
-func (s *SpeedTracker) Observe(now time.Time, bytes int64) {
-	if bytes <= 1_000_000 && !s.started {
-		return
+func NewSpeedTrackerFor(total int64) *SpeedTracker {
+	return &SpeedTracker{
+		total:     total,
+		window:    defaultSpeedWindow,
+		grace:     defaultSpeedGrace,
+		evalEvery: defaultSpeedEval,
+		needSlow:  defaultSpeedNeed,
 	}
-	s.started = true
-	s.samples = append(s.samples, speedSample{at: now, bytes: bytes})
+}
+
+func (s *SpeedTracker) HighWater() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.highWater
+}
+
+func (s *SpeedTracker) Observe(now time.Time, bytes int64) int64 {
+	if bytes > s.highWater {
+		s.highWater = bytes
+	}
+	if !s.started {
+		if s.highWater <= 1_000_000 {
+			return s.highWater
+		}
+		s.started = true
+		s.startedAt = now
+	}
+	s.samples = append(s.samples, speedSample{at: now, bytes: s.highWater})
 	cut := now.Add(-s.window)
 	i := 0
 	for i < len(s.samples) && s.samples[i].at.Before(cut) {
@@ -240,6 +342,7 @@ func (s *SpeedTracker) Observe(now time.Time, bytes int64) {
 	if i > 0 {
 		s.samples = s.samples[i:]
 	}
+	return s.highWater
 }
 
 func (s *SpeedTracker) WindowMBps() (float64, bool) {
@@ -248,32 +351,154 @@ func (s *SpeedTracker) WindowMBps() (float64, bool) {
 	}
 	first, last := s.samples[0], s.samples[len(s.samples)-1]
 	dt := last.at.Sub(first.at).Seconds()
-	if dt < 25 {
+	minDT := s.window.Seconds() * 0.8
+	if minDT < 25 {
+		minDT = 25
+	}
+	if dt < minDT {
 		return 0, false
 	}
 	delta := last.bytes - first.bytes
 	if delta < 0 {
 		delta = 0
 	}
-	return float64(delta) / dt / 1_000_000, true
+	mbps := float64(delta) / dt / 1_000_000
+	s.lastMBps = mbps
+	return mbps, true
 }
 
-func (s *SpeedTracker) Slow(minMBps float64, maxETA time.Duration, remaining int64) (bool, float64) {
-	mbps, ok := s.WindowMBps()
-	if !ok {
-		return false, 0
+func (s *SpeedTracker) remaining() int64 {
+	if s.total <= s.highWater {
+		return 0
 	}
+	return s.total - s.highWater
+}
+
+func (s *SpeedTracker) nearlyDone(mbps float64) bool {
+	if s.total > 0 && s.highWater*100 >= s.total*nearlyDonePercent {
+		return true
+	}
+	remain := s.remaining()
+	if mbps > 0 && remain > 0 {
+		eta := time.Duration(float64(remain) / (mbps * 1_000_000) * float64(time.Second))
+		if eta > 0 && eta < shortRemainETA {
+			return true
+		}
+	}
+	return false
+}
+
+// Slow reports whether the host should be abandoned. remaining is ignored;
+// the tracker uses its own high-water mark and catalog total.
+func (s *SpeedTracker) Slow(minMBps float64, maxETA time.Duration, remaining int64) (bool, float64) {
+	_ = remaining
+	now := time.Now()
+	if len(s.samples) > 0 {
+		now = s.samples[len(s.samples)-1].at
+	}
+	trip, mbps, _ := s.Decision(now, minMBps, maxETA)
+	return trip, mbps
+}
+
+func (s *SpeedTracker) Decision(now time.Time, minMBps float64, maxETA time.Duration) (bool, float64, string) {
+	mbps, ok := s.WindowMBps()
+	if !s.started || now.Sub(s.startedAt) < s.grace {
+		return false, mbps, ""
+	}
+	if !ok {
+		return false, s.lastMBps, ""
+	}
+	if s.nearlyDone(mbps) {
+		s.slowHits = 0
+		s.lastWhy = ""
+		return false, mbps, ""
+	}
+	if !s.lastEval.IsZero() && now.Sub(s.lastEval) < s.evalEvery {
+		return s.slowHits >= s.needSlow, mbps, s.lastWhy
+	}
+	s.lastEval = now
+
+	remain := s.remaining()
 	slow := minMBps > 0 && mbps < minMBps
-	if !slow && maxETA > 0 && mbps > 0 && remaining > 0 {
-		eta := time.Duration(float64(remaining) / (mbps * 1_000_000) * float64(time.Second))
-		slow = eta > maxETA
+	why := ""
+	if slow {
+		why = fmt.Sprintf("%.1f MB/s below %.0f MB/s", mbps, minMBps)
+	} else if maxETA > 0 && mbps > 0 && remain > 0 {
+		eta := time.Duration(float64(remain) / (mbps * 1_000_000) * float64(time.Second))
+		if eta > maxETA {
+			slow = true
+			why = fmt.Sprintf("ETA %s exceeds %s at %.1f MB/s", formatShortETA(eta), formatShortETA(maxETA), mbps)
+		}
 	}
 	if slow {
 		s.slowHits++
+		s.lastWhy = why
 	} else {
 		s.slowHits = 0
+		s.lastWhy = ""
 	}
-	return s.slowHits >= s.needSlow, mbps
+	if s.slowHits >= s.needSlow {
+		reason := s.lastWhy
+		if reason == "" {
+			reason = fmt.Sprintf("%.1f MB/s", mbps)
+		}
+		return true, mbps, fmt.Sprintf("%s for %d consecutive windows", reason, s.needSlow)
+	}
+	return false, mbps, s.lastWhy
+}
+
+const (
+	defaultPullStall   = 7 * time.Minute
+	defaultPullTimeout = 12 * time.Minute
+)
+
+// StallWatch detects a stuck image pull: either the status text stops changing
+// or the pull runs longer than the total timeout.
+type StallWatch struct {
+	started    time.Time
+	lastChange time.Time
+	lastKey    string
+	stallAfter time.Duration
+	totalAfter time.Duration
+}
+
+func NewStallWatch(stallAfter, totalAfter time.Duration) *StallWatch {
+	if stallAfter <= 0 {
+		stallAfter = defaultPullStall
+	}
+	if totalAfter <= 0 {
+		totalAfter = defaultPullTimeout
+	}
+	return &StallWatch{stallAfter: stallAfter, totalAfter: totalAfter}
+}
+
+func stallKey(status, msg string) string {
+	msg = ansiRE.ReplaceAllString(msg, "")
+	return strings.ToLower(strings.TrimSpace(status)) + "|" + strings.TrimSpace(msg)
+}
+
+func (w *StallWatch) Observe(now time.Time, status, msg string) (bool, string) {
+	if w == nil {
+		return false, ""
+	}
+	key := stallKey(status, msg)
+	if w.started.IsZero() {
+		w.started = now
+		w.lastChange = now
+		w.lastKey = key
+		return false, ""
+	}
+	if key != w.lastKey {
+		w.lastKey = key
+		w.lastChange = now
+	}
+	if w.totalAfter > 0 && now.Sub(w.started) >= w.totalAfter {
+		return true, fmt.Sprintf("image pull exceeded %s", w.totalAfter)
+	}
+	if w.stallAfter > 0 && now.Sub(w.lastChange) >= w.stallAfter {
+		return true, fmt.Sprintf("no image status progress for %s", w.stallAfter)
+	}
+	return false, ""
 }
 
 // SlowDownload remains for the simple elapsed-average case used by older tests.

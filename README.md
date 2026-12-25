@@ -38,7 +38,7 @@ Ctrl-C during `up`, or `vastly down`, destroys the instance.
 | `vastly models` | List shipped defaults and models you added |
 | `vastly models add <hf url or id> [--quant TIER] [--context N]` | Read the Hugging Face API and save a model |
 | `vastly price <model>` | Live cheapest / typical / fastest $/hr, offer count, and download ETA |
-| `vastly up <model> [--context N] [--max-price X] [--disk GB] [--backend vllm\|llamacpp] [--yes] [--direct]` | Confirm, rent, wait for `/v1/models`, write `.env` |
+| `vastly up <model> [--context N] [--max-price X] [--disk GB] [--backend vllm\|llamacpp] [--yes] [--direct] [--verbose] [--pull-stall D] [--pull-timeout D]` | Confirm, rent, wait for `/v1/models`, write `.env` |
 | `vastly status` | Instances, cost so far, endpoint |
 | `vastly down [--all]` | Stop a running `up`, destroy, and verify |
 | `vastly hosts` / `vastly hosts clear` | Show or forget measured host download speeds |
@@ -56,7 +56,8 @@ GGUF repos use the official `ghcr.io/ggml-org/llama.cpp:server-cuda` image. Safe
 
 - Default `--max-price` is **$1.20/hr**, including storage. Nothing is rented above that cap.
 - `up` ranks offers by price and host quality. Advertised `inet_down` is not trusted. Datacenter hosts are marked `DC` in `price` output. Use `--datacenter-only` to consider only datacenter hosts.
-- During download, vastly measures allocated bytes under `/models` and the Hugging Face / llama.cpp caches, including GGUF shards and `*.incomplete` blobs. After the first bytes, speed is judged on a sliding window. Below `--min-real-down` (default 30 MB/s) across several samples, it destroys the instance and tries the next offer, up to 3 hosts. Slow hosts are remembered for 7 days in `hosts.json`.
+- During download, vastly measures allocated bytes under `/models` and the Hugging Face / llama.cpp caches, including GGUF shards and `*.incomplete` blobs. Progress uses a high-water mark so temporary dips from renamed or merged files do not look like lost bytes. Speed is judged only after about 120 seconds of download, on a 90-second sliding window, and the host is switched only if the rate stays below `--min-real-down` (default 30 MB/s) for several consecutive windows. A host is kept if the download is already about 70% done or the remaining ETA is under a few minutes. Slow or stalled hosts are remembered for 7 days in `hosts.json`. Up to 3 hosts are tried.
+- Image pull shows one collapsed status line. Apt, dpkg, and Docker build noise is hidden unless `--verbose` is set or startup fails. If image status stops changing for `--pull-stall` (default 7m) or the pull lasts longer than `--pull-timeout` (default 12m), vastly destroys the instance, remembers the host, and tries the next offer.
 - Price ETAs are conservative and host-specific (remembered speed, datacenter flag, GPU memory bandwidth). They do not trust advertised `inet_down`.
 - If the local `up` process dies, `vastly status` warns that an instance may be orphaned. The instance also shuts itself down after about 15 minutes without a tunnel heartbeat, when Vast provides `CONTAINER_API_KEY` and `CONTAINER_ID`.
 - Default host filters: verified, amd64, reliability ≥ 0.98, compute capability ≥ 7.0 (7.5 for vLLM), CUDA ≥ 12, GPU memory bandwidth ≥ 400 GB/s, download ≥ 200 Mb/s, no CMP mining cards. Override with `--min-compute-cap`, `--min-cuda`, `--min-mem-bw`, `--min-reliability`, `--min-inet-down`, `--allow-unverified`, `--allow-arm`, `--allow-cmp`.

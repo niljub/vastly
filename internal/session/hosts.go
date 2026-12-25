@@ -115,7 +115,7 @@ func SlowHostIDs(minMBps float64) (machines, hosts map[int64]bool, measured map[
 		if h.HostID != 0 {
 			measured[h.HostID] = h.MBps
 		}
-		if minMBps > 0 && h.MBps > 0 && h.MBps < minMBps {
+		if minMBps > 0 && h.MBps < minMBps {
 			if h.MachineID != 0 {
 				machines[h.MachineID] = true
 			}
