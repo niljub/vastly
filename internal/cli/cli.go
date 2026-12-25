@@ -25,7 +25,7 @@ func Run(args []string, version string) int {
 	root := newRoot(version)
 	root.SetArgs(args)
 	if err := root.Execute(); err != nil {
-		_, _ = fmt.Fprintln(os.Stderr, err)
+		_, _ = fmt.Fprintln(os.Stderr, redactCLI(err.Error()))
 		return 1
 	}
 	return 0
@@ -552,6 +552,22 @@ func loadEndpoint() (envfile.Endpoint, error) {
 		return envfile.Endpoint{}, fmt.Errorf("no endpoint found; run vastly up first")
 	}
 	return envfile.Endpoint{BaseURL: st.BaseURL, APIKey: st.APIKey, Model: st.Model}, nil
+}
+
+func redactCLI(s string) string {
+	secrets := []string{os.Getenv("VAST_API_KEY"), os.Getenv("HF_TOKEN"), os.Getenv("HUGGING_FACE_HUB_TOKEN"), os.Getenv("OPENAI_API_KEY")}
+	if key, err := config.VastAPIKey(); err == nil {
+		secrets = append(secrets, key)
+	}
+	if st, err := session.Load(); err == nil && st != nil {
+		secrets = append(secrets, st.APIKey)
+	}
+	for _, secret := range secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
+	}
+	return s
 }
 
 func runtime() (*session.Runtime, error) {

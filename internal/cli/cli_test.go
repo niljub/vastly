@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/niljub/vastly/internal/vast"
@@ -182,6 +183,18 @@ func TestModelsAddNonTTYQuantAndDuplicate(t *testing.T) {
 	t.Setenv("VASTLY_HF_URL", srv2.URL)
 	if code := Run([]string{"models", "add", "org/Demo-GGUF"}, "test"); code != 0 {
 		t.Fatalf("non-tty add should pick default quant, exit %d", code)
+	}
+}
+
+func TestCLIErrorRedactsCanaries(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	t.Setenv("VAST_API_KEY", "vast-canary-aaa")
+	t.Setenv("HF_TOKEN", "hf-canary-bbb")
+	t.Setenv("OPENAI_API_KEY", "vk-canary-ccc")
+	got := redactCLI("provider echoed vast-canary-aaa hf-canary-bbb vk-canary-ccc")
+	if strings.Contains(got, "vast-canary-aaa") || strings.Contains(got, "hf-canary-bbb") || strings.Contains(got, "vk-canary-ccc") {
+		t.Fatalf("canary leaked: %s", got)
 	}
 }
 

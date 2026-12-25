@@ -824,7 +824,7 @@ func (rt *Runtime) showPull(prog *progressPrinter, inst *vast.Instance, verbose 
 		raw := strings.TrimSpace(ansiRE.ReplaceAllString(inst.StatusMsg, ""))
 		if raw != "" {
 			prog.done()
-			fmt.Fprintln(rt.out(), raw)
+			fmt.Fprintln(rt.out(), redactSecrets(raw))
 		}
 	}
 }
@@ -833,14 +833,30 @@ func (rt *Runtime) dumpPullFailure(id int64, inst *vast.Instance) {
 	if inst != nil {
 		raw := strings.TrimSpace(inst.StatusMsg)
 		if raw != "" {
-			fmt.Fprintf(rt.err(), "last status: %s\n", raw)
+			fmt.Fprintf(rt.err(), "last status: %s\n", redactSecrets(raw))
 		}
 	}
 	logs, err := rt.Vast.FetchLogs(id)
 	if err != nil || strings.TrimSpace(logs) == "" {
 		return
 	}
-	fmt.Fprintf(rt.err(), "container logs:\n%s\n", strings.TrimSpace(logs))
+	fmt.Fprintf(rt.err(), "container logs:\n%s\n", redactSecrets(strings.TrimSpace(logs)))
+}
+
+func redactSecrets(s string) string {
+	secrets := []string{config.HFToken()}
+	if key, err := config.VastAPIKey(); err == nil {
+		secrets = append(secrets, key)
+	}
+	if st, err := Load(); err == nil && st != nil {
+		secrets = append(secrets, st.APIKey)
+	}
+	for _, secret := range secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
+	}
+	return s
 }
 
 func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.Time, m catalog.Model, client *ssh.Client, minMBps float64, maxETA time.Duration, stall *StallWatch, verbose bool) error {
