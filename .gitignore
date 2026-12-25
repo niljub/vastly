@@ -1,0 +1,8 @@
+/vastly
+/vastly.exe
+/dist/
+/.env
+*.test
+coverage.out
+.idea/
+.vscode/
