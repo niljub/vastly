@@ -45,7 +45,6 @@ type Offer struct {
 	CPUArch      string  `json:"cpu_arch"`
 	Verification string  `json:"verification"`
 	InetDown     float64 `json:"inet_down"`
-	DirectPorts  int     `json:"direct_port_count"`
 	MachineID    int64   `json:"machine_id"`
 	HostID       int64   `json:"host_id"`
 	HostingType  int     `json:"hosting_type"`
@@ -84,12 +83,10 @@ type Instance struct {
 	StatusMsg    string  `json:"status_msg"`
 	SSHHost      string  `json:"ssh_host"`
 	SSHPort      int     `json:"ssh_port"`
-	PublicIP     string  `json:"public_ipaddr"`
 	DPHTotal     float64 `json:"dph_total"`
 	StartDate    float64 `json:"start_date"`
 	GPUName      string  `json:"gpu_name"`
 	NumGPUs      int     `json:"num_gpus"`
-	Ports        any     `json:"ports"`
 }
 
 type sshKeyList struct {
@@ -100,7 +97,7 @@ type sshKeyList struct {
 	} `json:"ssh_keys"`
 }
 
-func (c *Client) SearchOffers(f Filter, needDirectPort bool) ([]Offer, error) {
+func (c *Client) SearchOffers(f Filter) ([]Offer, error) {
 	body := map[string]any{
 		"type":      "ondemand",
 		"rentable":  map[string]any{"eq": true},
@@ -132,9 +129,6 @@ func (c *Client) SearchOffers(f Filter, needDirectPort bool) ([]Offer, error) {
 	}
 	if f.CPUArch != "" {
 		body["cpu_arch"] = map[string]any{"eq": f.CPUArch}
-	}
-	if needDirectPort {
-		body["direct_port_count"] = map[string]any{"gte": 1}
 	}
 	var resp SearchResponse
 	if err := c.doJSON(http.MethodPost, "/api/v0/bundles/", body, &resp); err != nil {

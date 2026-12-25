@@ -135,7 +135,7 @@ func (rt *Runtime) Price(m catalog.Model, context int, f vast.Filter) (vast.Pric
 	if f.ExcludeHosts == nil {
 		f.ExcludeHosts = slowH
 	}
-	offers, err := rt.Vast.SearchOffers(f, false)
+	offers, err := rt.Vast.SearchOffers(f)
 	if err != nil {
 		return vast.PriceRange{}, est, err
 	}
@@ -192,7 +192,6 @@ type UpOptions struct {
 	MaxPrice        float64
 	Backend         string
 	Yes             bool
-	Direct          bool
 	Timeout         time.Duration
 	EnvPath         string
 	Hold            bool
@@ -353,8 +352,8 @@ func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
 		Label:         label,
 		Disk:          diskGB,
 		Runtype:       "ssh_direct",
-		Onstart:       launch.Onstart(m, ctx, apiKey, config.HFToken(), opt.Direct),
-		Env:           launch.Env(m, apiKey, config.HFToken(), opt.Direct),
+		Onstart:       launch.Onstart(m, ctx, apiKey, config.HFToken()),
+		Env:           launch.Env(m, apiKey, config.HFToken()),
 		CancelUnavail: true,
 	}
 
@@ -415,52 +414,43 @@ func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
 	var tunnel *sshx.Tunnel
 	localPort := 0
 
-	if opt.Direct {
-		host := inst.PublicIP
-		port := remotePort
-		if host == "" {
-			host = inst.SSHHost
+	if inst.SSHHost == "" || inst.SSHPort == 0 {
+		if derr := destroy("missing ssh endpoint"); derr != nil {
+			return derr
 		}
-		baseURL = fmt.Sprintf("http://%s:%d/v1", host, port)
+		return fmt.Errorf("instance has no ssh host/port")
+	}
+	fmt.Fprintf(rt.out(), "ssh:       %s:%d\n", inst.SSHHost, inst.SSHPort)
+	client, err := sshx.WaitSSH(inst.SSHHost, inst.SSHPort, "root", kp.Signer, deadline)
+	if err != nil {
+		if derr := destroy("ssh failed"); derr != nil {
+			return derr
+		}
+		return err
+	}
+	lp, err := sshx.FreePort()
+	if err != nil {
+		_ = client.Close()
+		if derr := destroy("local port"); derr != nil {
+			return derr
+		}
+		return err
+	}
+	tunnel, err = sshx.StartTunnel(client, lp, remotePort)
+	if err != nil {
+		_ = client.Close()
+		if derr := destroy("tunnel failed"); derr != nil {
+			return derr
+		}
+		return err
+	}
+	defer func() { _ = tunnel.Close() }()
+	localPort = lp
+	if host, p, err := splitHostPort(tunnel.Local); err == nil {
+		localPort = p
+		baseURL = fmt.Sprintf("http://%s:%d/v1", host, p)
 	} else {
-		if inst.SSHHost == "" || inst.SSHPort == 0 {
-			if derr := destroy("missing ssh endpoint"); derr != nil {
-				return derr
-			}
-			return fmt.Errorf("instance has no ssh host/port")
-		}
-		fmt.Fprintf(rt.out(), "ssh:       %s:%d\n", inst.SSHHost, inst.SSHPort)
-		client, err := sshx.WaitSSH(inst.SSHHost, inst.SSHPort, "root", kp.Signer, deadline)
-		if err != nil {
-			if derr := destroy("ssh failed"); derr != nil {
-				return derr
-			}
-			return err
-		}
-		lp, err := sshx.FreePort()
-		if err != nil {
-			_ = client.Close()
-			if derr := destroy("local port"); derr != nil {
-				return derr
-			}
-			return err
-		}
-		tunnel, err = sshx.StartTunnel(client, lp, remotePort)
-		if err != nil {
-			_ = client.Close()
-			if derr := destroy("tunnel failed"); derr != nil {
-				return derr
-			}
-			return err
-		}
-		defer func() { _ = tunnel.Close() }()
-		localPort = lp
-		if host, p, err := splitHostPort(tunnel.Local); err == nil {
-			localPort = p
-			baseURL = fmt.Sprintf("http://%s:%d/v1", host, p)
-		} else {
-			baseURL = fmt.Sprintf("http://127.0.0.1:%d/v1", lp)
-		}
+		baseURL = fmt.Sprintf("http://127.0.0.1:%d/v1", lp)
 	}
 
 	fmt.Fprintf(rt.out(), "waiting for /v1/models ...\n")
@@ -534,7 +524,6 @@ func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
 		APIKey:     apiKey,
 		LocalPort:  localPort,
 		RemotePort: remotePort,
-		Direct:     opt.Direct,
 		BaseURL:    baseURL,
 		DPHTotal:   offer.DPHTotal,
 		SSHHost:    inst.SSHHost,
@@ -561,11 +550,6 @@ func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
 	fmt.Fprintf(rt.out(), "OPENAI_API_KEY=%s\n", apiKey)
 	fmt.Fprintf(rt.out(), "MODEL=%s\n", servedName(m))
 	fmt.Fprintf(rt.out(), "wrote %s\n", opt.EnvPath)
-	if opt.Direct {
-		fmt.Fprintf(rt.out(), "direct public port is open; keep the API key secret\n")
-		fmt.Fprintf(rt.out(), "run vastly down when finished\n")
-		return nil
-	}
 	fmt.Fprintf(rt.out(), "tunnel is in the foreground; Ctrl-C destroys the instance\n")
 	fmt.Fprintf(rt.out(), "in another terminal: source .env && vastly goose\n")
 

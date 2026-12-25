@@ -363,7 +363,6 @@ func upCmd() *cobra.Command {
 	var maxPrice float64
 	var backendOverride string
 	var yes bool
-	var direct bool
 	var timeout time.Duration
 	var flags offerFlags
 	var disk int
@@ -400,10 +399,9 @@ func upCmd() *cobra.Command {
 				MaxPrice:        maxPrice,
 				Backend:         backendOverride,
 				Yes:             yes,
-				Direct:          direct,
 				Timeout:         timeout,
 				EnvPath:         ".env",
-				Hold:            !direct,
+				Hold:            true,
 				Filter:          flags.filter(be, maxPrice),
 				DiskGB:          disk,
 				MinRealDownMBps: flags.minRealDown,
@@ -417,7 +415,6 @@ func upCmd() *cobra.Command {
 	cmd.Flags().Float64Var(&maxPrice, "max-price", config.DefaultMaxPrice, "max $/hr including storage")
 	cmd.Flags().StringVar(&backendOverride, "backend", "", "vllm or llamacpp")
 	cmd.Flags().BoolVar(&yes, "yes", false, "rent without confirmation")
-	cmd.Flags().BoolVar(&direct, "direct", false, "expose a public port instead of an SSH tunnel")
 	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "give up and destroy if the endpoint is not ready")
 	cmd.Flags().IntVar(&disk, "disk", 0, "requested disk size in GB (0 = automatic)")
 	cmd.Flags().Float64Var(&flags.minRealDown, "min-real-down", 30, "minimum measured download speed in MB/s before switching hosts")

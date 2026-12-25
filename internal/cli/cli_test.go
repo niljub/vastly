@@ -184,3 +184,19 @@ func TestModelsAddNonTTYQuantAndDuplicate(t *testing.T) {
 		t.Fatalf("non-tty add should pick default quant, exit %d", code)
 	}
 }
+
+func TestUpRejectsDirectFlag(t *testing.T) {
+	if code := Run([]string{"up", "qwen4-35b-abliterated", "--direct", "--yes"}, "test"); code == 0 {
+		t.Fatal("direct mode must not be accepted")
+	}
+	old := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	_ = Run([]string{"up", "--help"}, "test")
+	_ = w.Close()
+	os.Stdout = old
+	out, _ := io.ReadAll(r)
+	if bytes.Contains(out, []byte("--direct")) || bytes.Contains(bytes.ToLower(out), []byte("public port")) {
+		t.Fatalf("help still mentions direct mode: %s", out)
+	}
+}

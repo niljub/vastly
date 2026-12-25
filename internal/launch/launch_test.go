@@ -27,7 +27,7 @@ func TestDiskGBHeadroom(t *testing.T) {
 
 func TestOnstartLlamaAndVLLM(t *testing.T) {
 	g := catalog.Defaults()[0]
-	s := Onstart(g, 8192, "vk-secret", "", false)
+	s := Onstart(g, 8192, "vk-secret", "")
 	if !strings.Contains(s, "--jinja") || !strings.Contains(s, "aria2c -x16") {
 		t.Fatal(s)
 	}
@@ -35,21 +35,27 @@ func TestOnstartLlamaAndVLLM(t *testing.T) {
 		t.Fatal("tunnel mode should bind localhost")
 	}
 	v := catalog.Defaults()[2]
-	if !strings.Contains(Onstart(v, 8192, "vk", "", false), "HF_HUB_ENABLE_HF_TRANSFER") {
+	if !strings.Contains(Onstart(v, 8192, "vk", ""), "HF_HUB_ENABLE_HF_TRANSFER") {
 		t.Fatal("vllm should enable hf_transfer")
 	}
-	gTok := Onstart(g, 8192, "vk-secret", "hf_xxx", false)
+	gTok := Onstart(g, 8192, "vk-secret", "hf_xxx")
 	if !strings.Contains(gTok, `Authorization: Bearer $HF_TOKEN`) {
 		t.Fatal("gguf download should send HF_TOKEN")
 	}
 	if strings.Contains(gTok, "hf_xxx") && !strings.Contains(gTok, "export HF_TOKEN=") {
 		t.Fatal("token should only appear as the exported env assignment")
 	}
-	s = Onstart(v, 8192, "vk-secret", "hf_xxx", true)
+	s = Onstart(v, 8192, "vk-secret", "hf_xxx")
 	if !strings.Contains(s, "--enable-auto-tool-choice") || !strings.Contains(s, "hermes") {
 		t.Fatal(s)
 	}
-	if !strings.Contains(s, "0.0.0.0") {
-		t.Fatal("direct mode should bind all")
+	if strings.Contains(s, "0.0.0.0") || !strings.Contains(s, "--host 127.0.0.1") {
+		t.Fatal("server must bind localhost for the SSH tunnel")
+	}
+	env := Env(v, "vk", "")
+	for k := range env {
+		if strings.HasPrefix(k, "-p ") {
+			t.Fatalf("public port mapping must not be requested: %s", k)
+		}
 	}
 }

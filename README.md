@@ -40,7 +40,7 @@ Ctrl-C during `up`, or `vastly down`, destroys the instance.
 | `vastly models` | List shipped defaults and models you added |
 | `vastly models add <hf url or id> [--quant TIER] [--context N]` | Read the Hugging Face API and save a model |
 | `vastly price <model>` | Live cheapest / typical / fastest $/hr, offer count, and download ETA |
-| `vastly up <model> [--context N] [--max-price X] [--disk GB] [--backend vllm\|llamacpp] [--yes] [--direct] [--verbose] [--pull-stall D] [--pull-timeout D]` | Confirm, rent, wait for `/v1/models`, write `.env` |
+| `vastly up <model> [--context N] [--max-price X] [--disk GB] [--backend vllm\|llamacpp] [--yes] [--verbose] [--pull-stall D] [--pull-timeout D]` | Confirm, rent, wait for `/v1/models`, write `.env` |
 | `vastly status` | Instances, cost so far, endpoint |
 | `vastly down [--all]` | Stop a running `up`, destroy, and verify |
 | `vastly hosts` / `vastly hosts clear` | Show or forget measured host download speeds |
@@ -68,7 +68,7 @@ GGUF repos use the official `ghcr.io/ggml-org/llama.cpp:server-cuda` image. Safe
 - Disk size is model bytes plus headroom (20 GB llama.cpp, 40 GB vLLM) so the container image and download temp files fit. Override with `--disk`. Offers are filtered by `disk_space`.
 - Model downloads use multiple connections when `aria2c` or `hf_transfer` is available, and fall back to a single stream.
 - Any failure, timeout, or Ctrl-C during `up` destroys the instance. Instances are labeled `vastly-<id>` so `down --all` can find them. `No space left on device` fails fast and suggests a larger `--disk`.
-- The model server gets a random per-instance API key. By default the port stays on the remote localhost and is reached through an SSH tunnel. `--direct` opens a public port; use it only if you accept that exposure.
+- The model server gets a random per-instance API key. The port stays on the remote localhost and is reached only through an SSH tunnel.
 - vastly never writes client config files. Connectors pass environment variables only.
 - The Vast API key is never logged.
 

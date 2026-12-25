@@ -16,7 +16,6 @@ type State struct {
 	APIKey     string  `json:"api_key"`
 	LocalPort  int     `json:"local_port"`
 	RemotePort int     `json:"remote_port"`
-	Direct     bool    `json:"direct"`
 	BaseURL    string  `json:"base_url"`
 	DPHTotal   float64 `json:"dph_total"`
 	SSHHost    string  `json:"ssh_host,omitempty"`

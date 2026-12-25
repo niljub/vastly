@@ -35,11 +35,8 @@ func ResolveDiskGB(m catalog.Model, override int) int {
 	return DiskGB(m)
 }
 
-func Onstart(m catalog.Model, context int, apiKey, hfToken string, bindAll bool) string {
+func Onstart(m catalog.Model, context int, apiKey, hfToken string) string {
 	host := "127.0.0.1"
-	if bindAll {
-		host = "0.0.0.0"
-	}
 	port := backend.Port(m.Backend)
 	var b strings.Builder
 	b.WriteString("#!/bin/bash\nset -euo pipefail\n")
@@ -123,17 +120,13 @@ func filepathBase(p string) string {
 	return p
 }
 
-func Env(m catalog.Model, apiKey, hfToken string, bindAll bool) map[string]string {
-	port := backend.Port(m.Backend)
+func Env(m catalog.Model, apiKey, hfToken string) map[string]string {
 	env := map[string]string{
 		"VASTLY_API_KEY": apiKey,
 	}
 	if hfToken != "" {
 		env["HF_TOKEN"] = hfToken
 		env["HUGGING_FACE_HUB_TOKEN"] = hfToken
-	}
-	if bindAll {
-		env[fmt.Sprintf("-p %d:%d", port, port)] = "1"
 	}
 	return env
 }
