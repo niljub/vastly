@@ -225,11 +225,26 @@ func TestDownAllDestroysLabeled(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}}
+	wd, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(wd) }()
+	if err := os.WriteFile(".env", []byte("KEEP=1\nOPENAI_BASE_URL=http://x\nOPENAI_API_KEY=k\nMODEL=m\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := rt.Down(true); err != nil {
 		t.Fatal(err)
 	}
 	if !destroyed[1] {
 		t.Fatal("labeled instance not destroyed")
+	}
+	b, err := os.ReadFile(".env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "KEEP=1\n" {
+		t.Fatalf("down should remove only endpoint keys, got %q", b)
 	}
 }
 

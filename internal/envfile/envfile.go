@@ -3,6 +3,7 @@ package envfile
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 )
@@ -13,61 +14,58 @@ type Endpoint struct {
 	Model   string
 }
 
-func Write(path string, ep Endpoint) error {
-	type kv struct {
-		key  string
-		line string
-		raw  bool
-	}
-	var rows []kv
-	seen := map[string]int{}
-	if f, err := os.Open(path); err == nil {
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			line := sc.Text()
-			trim := strings.TrimSpace(line)
-			if trim == "" || strings.HasPrefix(trim, "#") || !strings.Contains(line, "=") {
-				rows = append(rows, kv{line: line, raw: true})
-				continue
-			}
-			k, _, _ := strings.Cut(line, "=")
-			k = strings.TrimSpace(k)
-			seen[k] = len(rows)
-			rows = append(rows, kv{key: k, line: line})
-		}
-		_ = f.Close()
-	}
-	set := func(k, v string) {
-		line := k + "=" + v
-		if i, ok := seen[k]; ok {
-			rows[i].line = line
-			return
-		}
-		seen[k] = len(rows)
-		rows = append(rows, kv{key: k, line: line})
-	}
-	set("OPENAI_BASE_URL", ep.BaseURL)
-	set("OPENAI_API_KEY", ep.APIKey)
-	set("MODEL", ep.Model)
+var endpointKeys = []string{"OPENAI_BASE_URL", "OPENAI_API_KEY", "MODEL"}
 
-	var b strings.Builder
-	for _, r := range rows {
-		b.WriteString(r.line)
-		b.WriteByte('\n')
+func Write(path string, ep Endpoint) error {
+	lines, err := readLines(path)
+	if err != nil {
+		return err
 	}
-	return os.WriteFile(path, []byte(b.String()), 0o600)
+	lines = upsert(lines, "OPENAI_BASE_URL", ep.BaseURL)
+	lines = upsert(lines, "OPENAI_API_KEY", ep.APIKey)
+	lines = upsert(lines, "MODEL", ep.Model)
+	return writeAtomic(path, lines)
+}
+
+func RemoveEndpoint(path string) error {
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	lines, err := readLines(path)
+	if err != nil {
+		return err
+	}
+	drop := map[string]bool{}
+	for _, k := range endpointKeys {
+		drop[k] = true
+	}
+	out := lines[:0]
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if trim == "" || strings.HasPrefix(trim, "#") || !strings.Contains(line, "=") {
+			out = append(out, line)
+			continue
+		}
+		k, _, _ := strings.Cut(line, "=")
+		if drop[strings.TrimSpace(k)] {
+			continue
+		}
+		out = append(out, line)
+	}
+	return writeAtomic(path, out)
 }
 
 func Read(path string) (Endpoint, error) {
-	f, err := os.Open(path)
+	lines, err := readLines(path)
 	if err != nil {
 		return Endpoint{}, err
 	}
-	defer func() { _ = f.Close() }()
 	vals := map[string]string{}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -75,7 +73,7 @@ func Read(path string) (Endpoint, error) {
 		if !ok {
 			continue
 		}
-		vals[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		vals[strings.TrimSpace(k)] = unquote(strings.TrimSpace(v))
 	}
 	ep := Endpoint{
 		BaseURL: vals["OPENAI_BASE_URL"],
@@ -86,4 +84,80 @@ func Read(path string) (Endpoint, error) {
 		return ep, fmt.Errorf("%s is missing OPENAI_BASE_URL, OPENAI_API_KEY, or MODEL", path)
 	}
 	return ep, nil
+}
+
+func readLines(path string) ([]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	r := bufio.NewReader(f)
+	var lines []string
+	for {
+		line, err := r.ReadString('\n')
+		if len(line) > 0 {
+			lines = append(lines, strings.TrimRight(line, "\r\n"))
+		}
+		if err == io.EOF {
+			return lines, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+func upsert(lines []string, key, value string) []string {
+	line := key + "=" + quote(value)
+	for i, existing := range lines {
+		trim := strings.TrimSpace(existing)
+		if trim == "" || strings.HasPrefix(trim, "#") || !strings.Contains(existing, "=") {
+			continue
+		}
+		k, _, _ := strings.Cut(existing, "=")
+		if strings.TrimSpace(k) == key {
+			lines[i] = line
+			return lines
+		}
+	}
+	return append(lines, line)
+}
+
+func quote(v string) string {
+	if v == "" || strings.ContainsAny(v, " \t#\"'\\$`") {
+		return `"` + strings.ReplaceAll(v, `"`, `\"`) + `"`
+	}
+	return v
+}
+
+func unquote(v string) string {
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		return strings.ReplaceAll(v[1:len(v)-1], `\"`, `"`)
+	}
+	return v
+}
+
+func writeAtomic(path string, lines []string) error {
+	var b strings.Builder
+	for _, line := range lines {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }

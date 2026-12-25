@@ -1087,7 +1087,7 @@ func (rt *Runtime) Down(all bool) error {
 	if len(ids) == 0 {
 		fmt.Fprintf(rt.out(), "nothing to destroy\n")
 		_ = Clear()
-		return nil
+		return envfile.RemoveEndpoint(".env")
 	}
 	for _, id := range ids {
 		fmt.Fprintf(rt.out(), "destroying %d\n", id)
@@ -1101,6 +1101,9 @@ func (rt *Runtime) Down(all bool) error {
 		fmt.Fprintf(rt.out(), "destroyed %d\n", id)
 	}
 	_ = Clear()
+	if err := envfile.RemoveEndpoint(".env"); err != nil {
+		return err
+	}
 	return nil
 }
 
