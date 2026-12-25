@@ -81,10 +81,20 @@ func EstimateVRAM(m catalog.Model, context int) vram.Estimate {
 	if context <= 0 {
 		context = config.DefaultContext
 	}
-	if m.Backend == backend.VLLM {
+	if m.Backend == backend.VLLM && m.ParamCount > 0 {
 		return vram.FromSafetensors(m.ParamCount, m.DType, m.Layers, m.KVHeads, m.HeadDim, context)
 	}
 	return vram.FromGGUF(m.FileBytes, m.Layers, m.KVHeads, m.HeadDim, context)
+}
+
+func RequireWeightSize(m catalog.Model) error {
+	if m.Backend == backend.VLLM && m.ParamCount > 0 {
+		return nil
+	}
+	if m.FileBytes > 0 {
+		return nil
+	}
+	return fmt.Errorf("unknown weight size for %s; refusing to price or rent", m.Name)
 }
 
 func ContextFor(m catalog.Model, override int) int {
@@ -102,9 +112,15 @@ func ContextFor(m catalog.Model, override int) int {
 }
 
 func (rt *Runtime) Price(m catalog.Model, context int, f vast.Filter) (vast.PriceRange, vram.Estimate, error) {
+	if err := RequireWeightSize(m); err != nil {
+		return vast.PriceRange{}, vram.Estimate{}, err
+	}
 	ctx := ContextFor(m, context)
 	est := EstimateVRAM(m, ctx)
 	f.MinVRAMMB = est.TotalMB
+	if m.Backend == backend.VLLM {
+		f.VRAMUsable = 0.90
+	}
 	if f.DiskGB <= 0 {
 		f.DiskGB = launch.DiskGB(m)
 	}

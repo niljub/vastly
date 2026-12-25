@@ -36,8 +36,8 @@ func TestPriceDryRunWithMocks(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(vast.SearchResponse{Offers: []vast.Offer{
-			{ID: 1, GPUName: "L40S", GPURAM: 49152, GPUTotalRAM: 49152, GPUMemBW: 864, NumGPUs: 1, DPHTotal: 0.55, DLPerf: 35, DiskSpace: 200, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 800},
-			{ID: 2, GPUName: "A100", GPURAM: 81920, GPUTotalRAM: 81920, GPUMemBW: 1555, NumGPUs: 1, DPHTotal: 0.95, DLPerf: 80, DiskSpace: 200, CUDAMaxGood: 12.4, ComputeCap: 800, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 1500},
+			{ID: 1, GPUName: "L40S", GPURAM: 49152, GPUTotalRAM: 49152, GPUMemBW: 864, NumGPUs: 1, DPHTotal: 0.55, DLPerf: 35, DiskSpace: 200, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 800, Rentable: true},
+			{ID: 2, GPUName: "A100", GPURAM: 81920, GPUTotalRAM: 81920, GPUMemBW: 1555, NumGPUs: 1, DPHTotal: 0.95, DLPerf: 80, DiskSpace: 200, CUDAMaxGood: 12.4, ComputeCap: 800, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 1500, Rentable: true},
 		}})
 	})
 	srv := httptest.NewServer(mux)

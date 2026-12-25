@@ -14,6 +14,18 @@ import (
 	"github.com/niljub/vastly/internal/vast"
 )
 
+func TestPriceRejectsUnknownWeightSize(t *testing.T) {
+	rt := &Runtime{Vast: vast.New("http://127.0.0.1:1", "k"), Stdout: ioDiscard{}}
+	_, _, err := rt.Price(catalog.Model{Name: "mystery", Backend: "vllm"}, 8192, vast.Filter{MaxPrice: 1.2})
+	if err == nil || !strings.Contains(err.Error(), "unknown weight size") {
+		t.Fatalf("got %v", err)
+	}
+	est := EstimateVRAM(catalog.Model{Backend: "vllm", FileBytes: 32 << 30}, 8192)
+	if est.WeightBytes != 32<<30 {
+		t.Fatalf("expected file bytes fallback, got %d", est.WeightBytes)
+	}
+}
+
 func TestPriceWithMockVast(t *testing.T) {
 	srv := mockVast(t, mockOpts{})
 	defer srv.Close()

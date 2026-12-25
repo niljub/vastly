@@ -310,6 +310,9 @@ func priceCmd() *cobra.Command {
 				return err
 			}
 			f := flags.filter(m.Backend, maxPrice)
+			if m.Backend == backend.VLLM {
+				f.VRAMUsable = 0.90
+			}
 			f.DiskGB = launch.ResolveDiskGB(m, disk)
 			pr, est, err := rt.Price(m, context, f)
 			if err != nil {

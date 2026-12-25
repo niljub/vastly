@@ -18,9 +18,9 @@ func TestFilterAndPriceRange(t *testing.T) {
 	offers := []Offer{
 		goodOffer(1, "RTX 4090", 0.40, 20, 800, 1000, 890),
 		goodOffer(2, "A100", 0.90, 50, 1200, 1500, 800),
-		{ID: 3, GPUName: "RTX 3060", GPURAM: 8192, DPHTotal: 0.10, DLPerf: 8, DiskSpace: 40, ComputeCap: 860, GPUMemBW: 360, CUDAMaxGood: 12, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 500},
+		{ID: 3, GPUName: "RTX 3060", GPURAM: 8192, DPHTotal: 0.10, DLPerf: 8, DiskSpace: 40, ComputeCap: 860, GPUMemBW: 360, CUDAMaxGood: 12, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 500, Rentable: true},
 		goodOffer(4, "H100", 1.50, 80, 2000, 2000, 900),
-		{ID: 5, GPUName: "L40S", GPURAM: 40960, GPUTotalRAM: 40960, DPHTotal: 0.70, DLPerf: 40, DiskSpace: 20, ComputeCap: 890, GPUMemBW: 864, CUDAMaxGood: 12.2, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900},
+		{ID: 5, GPUName: "L40S", GPURAM: 40960, GPUTotalRAM: 40960, DPHTotal: 0.70, DLPerf: 40, DiskSpace: 20, ComputeCap: 890, GPUMemBW: 864, CUDAMaxGood: 12.2, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900, Rentable: true},
 	}
 	f := DefaultFilter("llamacpp")
 	f.MinVRAMMB = 24000
@@ -52,7 +52,7 @@ func TestFilterRejectsBadHardware(t *testing.T) {
 	offers := []Offer{
 		goodOffer(1, "CMP 170HX", 0.12, 10, 800, 1400, 800),
 		goodOffer(2, "Tesla P40", 0.15, 8, 600, 346, 610),
-		{ID: 3, GPUName: "GB10", GPURAM: 128000, GPUTotalRAM: 128000, GPUMemBW: 273, DPHTotal: 0.40, DLPerf: 20, DiskSpace: 200, CUDAMaxGood: 12.8, ComputeCap: 1200, CPUArch: "arm64", Verification: "verified", Reliability2: 0.99, InetDown: 900},
+		{ID: 3, GPUName: "GB10", GPURAM: 128000, GPUTotalRAM: 128000, GPUMemBW: 273, DPHTotal: 0.40, DLPerf: 20, DiskSpace: 200, CUDAMaxGood: 12.8, ComputeCap: 1200, CPUArch: "arm64", Verification: "verified", Reliability2: 0.99, InetDown: 900, Rentable: true},
 		goodOffer(4, "RTX 4090", 0.45, 40, 900, 1008, 890),
 	}
 	fit := FilterOffers(offers, f)
@@ -93,6 +93,47 @@ func TestDownloadETA(t *testing.T) {
 	}
 	if FormatETA(got) != "30m" {
 		t.Fatalf("format=%s", FormatETA(got))
+	}
+}
+
+func TestFilterRejectsSparseAndUnrentable(t *testing.T) {
+	f := DefaultFilter("llamacpp")
+	f.MinVRAMMB = 1000
+	f.MaxPrice = 1.20
+	f.DiskGB = 32
+	good := goodOffer(1, "RTX 4090", 0.40, 20, 800, 1000, 890)
+	sparse := good
+	sparse.ID = 0
+	unrentable := goodOffer(2, "RTX 4090", 0.40, 20, 800, 1000, 890)
+	unrentable.Rentable = false
+	noVRAM := goodOffer(3, "RTX 4090", 0.40, 20, 800, 1000, 890)
+	noVRAM.GPURAM, noVRAM.GPUTotalRAM = 0, 0
+	noDisk := goodOffer(4, "RTX 4090", 0.40, 20, 800, 1000, 890)
+	noDisk.DiskSpace = 0
+	fit := FilterOffers([]Offer{good, sparse, unrentable, noVRAM, noDisk}, f)
+	if len(fit) != 1 || fit[0].ID != 1 {
+		t.Fatalf("%+v", fit)
+	}
+}
+
+func TestVLLMUsesNinetyPercentVRAM(t *testing.T) {
+	f := DefaultFilter("vllm")
+	f.MinVRAMMB = 20000
+	f.MaxPrice = 1.20
+	f.DiskGB = 32
+	offer := goodOffer(1, "RTX 4090", 0.40, 20, 800, 1000, 890)
+	offer.GPURAM, offer.GPUTotalRAM = 21000, 21000 // 90% is 18900 < 20000
+	fit := FilterOffers([]Offer{offer}, f)
+	if len(fit) != 0 {
+		t.Fatalf("expected 90%% vram check to reject, got %+v", fit)
+	}
+	llama := DefaultFilter("llamacpp")
+	llama.MinVRAMMB = 20000
+	llama.MaxPrice = 1.20
+	llama.DiskGB = 32
+	fit = FilterOffers([]Offer{offer}, llama)
+	if len(fit) != 1 {
+		t.Fatalf("llamacpp should use full VRAM, got %+v", fit)
 	}
 }
 

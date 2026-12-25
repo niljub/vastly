@@ -25,6 +25,7 @@ type Filter struct {
 	ExcludeMachines map[int64]bool
 	ExcludeHosts    map[int64]bool
 	ExcludeOffers   map[int64]bool
+	VRAMUsable      float64 // fraction of GPU RAM usable; 0 means 1.0
 }
 
 func DefaultFilter(backend string) Filter {
@@ -38,6 +39,7 @@ func DefaultFilter(backend string) Filter {
 	}
 	if backend == "vllm" {
 		f.MinComputeCap = 750
+		f.VRAMUsable = 0.90
 	} else {
 		f.MinComputeCap = 700
 	}
@@ -58,13 +60,20 @@ func (o Offer) IsCMP() bool {
 func FilterOffers(offers []Offer, f Filter) []Offer {
 	out := make([]Offer, 0, len(offers))
 	for _, o := range offers {
-		if o.VRAMMB() > 0 && f.MinVRAMMB > 0 && o.VRAMMB() < float64(f.MinVRAMMB) {
+		if o.ID <= 0 || !o.Rentable {
+			continue
+		}
+		usable := o.VRAMMB()
+		if f.VRAMUsable > 0 && f.VRAMUsable < 1 {
+			usable *= f.VRAMUsable
+		}
+		if f.MinVRAMMB > 0 && (o.VRAMMB() <= 0 || usable < float64(f.MinVRAMMB)) {
 			continue
 		}
 		if o.DPHTotal <= 0 || (f.MaxPrice > 0 && o.DPHTotal > f.MaxPrice) {
 			continue
 		}
-		if f.DiskGB > 0 && o.DiskSpace > 0 && o.DiskSpace < float64(f.DiskGB) {
+		if f.DiskGB > 0 && (o.DiskSpace <= 0 || o.DiskSpace < float64(f.DiskGB)) {
 			continue
 		}
 		if f.MinComputeCap > 0 && o.ComputeCap < f.MinComputeCap {
