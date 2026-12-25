@@ -329,6 +329,11 @@ func priceCmd() *cobra.Command {
 			if err := hf.RequireCompleteShards(m.Files); err != nil {
 				return err
 			}
+			if len(m.Files) > 0 {
+				if err := hf.VerifyArtifacts(m.Repo, m.Files, config.HFToken()); err != nil {
+					return err
+				}
+			}
 			rt, err := runtime()
 			if err != nil {
 				return err

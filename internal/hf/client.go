@@ -165,6 +165,24 @@ func RequireAccess(repo, token string) error {
 	return nil
 }
 
+func VerifyArtifacts(repo string, files []string, token string) error {
+	if len(files) == 0 {
+		return fmt.Errorf("no selected artifacts for %s", repo)
+	}
+	c := New(configHFBase(), token)
+	for _, file := range files {
+		path := "/" + repo + "/resolve/main/" + file
+		buf, err := c.GetRange(path, 0, 0)
+		if err != nil {
+			return fmt.Errorf("cannot verify %s: %w", file, err)
+		}
+		if len(buf) == 0 {
+			return fmt.Errorf("truncated metadata for %s", file)
+		}
+	}
+	return nil
+}
+
 func configHFBase() string {
 	if u := strings.TrimSpace(os.Getenv("VASTLY_HF_URL")); u != "" {
 		return strings.TrimRight(u, "/")

@@ -40,6 +40,22 @@ func TestRequireCompleteShards(t *testing.T) {
 	}
 }
 
+func TestVerifyArtifactsDeniesSecondShard(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "00002") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte("GGUF"))
+	}))
+	defer srv.Close()
+	t.Setenv("VASTLY_HF_URL", srv.URL)
+	err := VerifyArtifacts("org/model", []string{"m-00001-of-00002.gguf", "m-00002-of-00002.gguf"}, "hf_xxx")
+	if err == nil {
+		t.Fatal("denied second shard must block rental")
+	}
+}
+
 func TestRequireAccessGatedWithoutToken(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"id":"org/gated","gated":"auto"}`))
