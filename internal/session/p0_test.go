@@ -1,0 +1,373 @@
+package session
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/niljub/vastly/internal/catalog"
+	"github.com/niljub/vastly/internal/vast"
+)
+
+func TestInterruptDuringDelayedCreateCleansLabel(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	label := ""
+	destroyed := false
+	creates := 0
+	mux := p0Mux(t, []vast.Offer{p0Offer(7, 0.42)})
+	mux.HandleFunc("/api/v0/asks/7/", func(w http.ResponseWriter, r *http.Request) {
+		creates++
+		var req vast.CreateRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		label = req.Label
+		mu.Unlock()
+		close(started)
+		<-release
+		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 55})
+	})
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !destroyed && label != "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: label, ActualStatus: "loading"}}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+	})
+	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			mu.Lock()
+			destroyed = true
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	interrupt := make(chan struct{})
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}, Stderr: ioDiscard{}, Interrupt: interrupt}
+	m, _ := catalog.Lookup("qwen2.5-coder-7b")
+	done := make(chan error, 1)
+	go func() {
+		done <- rt.Up(UpOptions{Model: m, MaxPrice: 1.20, Yes: true, Timeout: 3 * time.Second, EnvPath: filepath.Join(dir, ".env"), Hold: false})
+	}()
+	<-started
+	close(interrupt)
+	close(release)
+	err := <-done
+	if err == nil {
+		t.Fatal("expected interrupt error")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !destroyed {
+		st, _ := Load()
+		if st == nil || (st.InstanceID == 0 && st.Label == "") {
+			t.Fatalf("interrupted create left rental without destroy or state: %v", err)
+		}
+	}
+	if creates != 1 {
+		t.Fatalf("creates=%d", creates)
+	}
+}
+
+func TestInterruptDuringReplacementDoesNotLeaveSecondRental(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	creates := map[int64]int{}
+	destroyed := map[int64]bool{}
+	labels := map[int64]string{}
+	mux := p0Mux(t, []vast.Offer{p0Offer(7, 0.42), p0Offer(9, 0.50)})
+	mux.HandleFunc("/api/v0/asks/7/", func(w http.ResponseWriter, r *http.Request) {
+		creates[7]++
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"msg":"offer 7 is no longer available"}`))
+	})
+	mux.HandleFunc("/api/v0/asks/9/", func(w http.ResponseWriter, r *http.Request) {
+		creates[9]++
+		var req vast.CreateRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		labels[9] = req.Label
+		close(started)
+		<-release
+		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 77})
+	})
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		list := []vast.Instance{}
+		if labels[9] != "" && !destroyed[77] {
+			list = append(list, vast.Instance{ID: 77, Label: labels[9], ActualStatus: "loading"})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": list})
+	})
+	mux.HandleFunc("/api/v0/instances/77/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			destroyed[77] = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	interrupt := make(chan struct{})
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}, Stderr: ioDiscard{}, Interrupt: interrupt}
+	m, _ := catalog.Lookup("qwen2.5-coder-7b")
+	done := make(chan error, 1)
+	go func() {
+		done <- rt.Up(UpOptions{Model: m, MaxPrice: 1.20, Yes: true, Timeout: 3 * time.Second, EnvPath: filepath.Join(dir, ".env"), MaxRetries: 3})
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("up returned before replacement create: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for replacement create")
+	}
+	close(interrupt)
+	close(release)
+	if err := <-done; err == nil {
+		t.Fatal("expected interrupt")
+	}
+	if creates[9] != 1 {
+		t.Fatalf("replacement creates=%v", creates)
+	}
+	if !destroyed[77] {
+		st, _ := Load()
+		if st == nil || st.InstanceID != 77 {
+			t.Fatal("replacement rental was neither destroyed nor recorded")
+		}
+	}
+}
+
+func TestDownKeepsStateWhenVerificationUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	if err := Save(&State{InstanceID: 55, Label: "vastly-test"}); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"success":false}`))
+	})
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: "vastly-test", ActualStatus: "running"}}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	var errBuf bytes.Buffer
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}, Stderr: &errBuf}
+	if err := rt.Down(false); err == nil {
+		t.Fatal("expected nonzero verification failure")
+	}
+	st, _ := Load()
+	if st == nil || st.InstanceID != 55 {
+		t.Fatal("state cleared after unverified delete")
+	}
+	if !strings.Contains(errBuf.String(), "vastly down") && !strings.Contains(errBuf.String(), "Vast console") {
+		t.Fatalf("missing recovery hint: %s", errBuf.String())
+	}
+}
+
+func TestVerifyGoneAuthoritativeCases(t *testing.T) {
+	cases := []struct {
+		name    string
+		list    http.HandlerFunc
+		wantErr bool
+	}{
+		{"genuine absent", func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+		}, false},
+		{"status destroyed", func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, ActualStatus: "destroyed"}}})
+		}, false},
+		{"still present", func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, ActualStatus: "running"}}})
+		}, true},
+		{"forbidden", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}, true},
+		{"unavailable", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}, true},
+		{"malformed", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"instances":`))
+		}, true},
+		{"missing status envelope", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}, true},
+	}
+	old := verifyGoneWait
+	verifyGoneWait = 400 * time.Millisecond
+	defer func() { verifyGoneWait = old }()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.list)
+			defer srv.Close()
+			rt := &Runtime{Vast: vast.New(srv.URL, "k")}
+			err := rt.verifyGone(55)
+			if tc.wantErr && err == nil {
+				t.Fatal("expected verification failure")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCreateWithoutIDDoesNotRentReplacement(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	creates := map[int64]int{}
+	label := ""
+	destroyed := false
+	mux := p0Mux(t, []vast.Offer{p0Offer(7, 0.42), p0Offer(9, 0.50)})
+	mux.HandleFunc("/api/v0/asks/7/", func(w http.ResponseWriter, r *http.Request) {
+		creates[7]++
+		var req vast.CreateRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		label = req.Label
+		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 0, Msg: "accepted"})
+	})
+	mux.HandleFunc("/api/v0/asks/9/", func(w http.ResponseWriter, r *http.Request) {
+		creates[9]++
+		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 99})
+	})
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		if label != "" && !destroyed {
+			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: label, ActualStatus: "loading"}}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+	})
+	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			destroyed = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+	m, _ := catalog.Lookup("qwen2.5-coder-7b")
+	err := rt.Up(UpOptions{Model: m, MaxPrice: 1.20, Yes: true, Timeout: 2 * time.Second, EnvPath: filepath.Join(dir, ".env"), MaxRetries: 3})
+	if err == nil {
+		t.Fatal("expected unresolved create to stop")
+	}
+	if creates[9] != 0 {
+		t.Fatalf("replacement create started: %v err=%v", creates, err)
+	}
+}
+
+func TestFailedCleanupDoesNotRentReplacement(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	creates := map[int64]int{}
+	mux := p0Mux(t, []vast.Offer{p0Offer(7, 0.42), p0Offer(9, 0.50)})
+	mux.HandleFunc("/api/v0/asks/7/", func(w http.ResponseWriter, r *http.Request) {
+		creates[7]++
+		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 55})
+	})
+	mux.HandleFunc("/api/v0/asks/9/", func(w http.ResponseWriter, r *http.Request) {
+		creates[9]++
+		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 99})
+	})
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: "vastly-test", ActualStatus: "exited"}}})
+	})
+	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"success":false,"msg":"delete failed"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": vast.Instance{ID: 55, ActualStatus: "exited"}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	var errBuf bytes.Buffer
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}, Stderr: &errBuf}
+	m, _ := catalog.Lookup("qwen2.5-coder-7b")
+	err := rt.Up(UpOptions{Model: m, MaxPrice: 1.20, Yes: true, Timeout: 2 * time.Second, EnvPath: filepath.Join(dir, ".env"), MaxRetries: 3})
+	if err == nil {
+		t.Fatal("expected cleanup failure")
+	}
+	if creates[9] != 0 {
+		t.Fatalf("replacement create after failed cleanup: %v", creates)
+	}
+	st, _ := Load()
+	if st == nil || st.InstanceID != 55 {
+		t.Fatal("state not kept after failed cleanup")
+	}
+	if !strings.Contains(errBuf.String(), "vastly down") {
+		t.Fatalf("missing down hint: %s", errBuf.String())
+	}
+}
+
+func TestCreate429DoesNotRetry(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	creates := 0
+	mux := p0Mux(t, []vast.Offer{p0Offer(7, 0.42), p0Offer(9, 0.50)})
+	mux.HandleFunc("/api/v0/asks/7/", func(w http.ResponseWriter, r *http.Request) {
+		creates++
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"msg":"rate limited"}`))
+	})
+	mux.HandleFunc("/api/v0/asks/9/", func(w http.ResponseWriter, r *http.Request) {
+		creates++
+		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 99})
+	})
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+	m, _ := catalog.Lookup("qwen2.5-coder-7b")
+	if err := rt.Up(UpOptions{Model: m, MaxPrice: 1.20, Yes: true, Timeout: 2 * time.Second, EnvPath: filepath.Join(dir, ".env")}); err == nil {
+		t.Fatal("expected rate limit error")
+	}
+	if creates != 1 {
+		t.Fatalf("429 retried: creates=%d", creates)
+	}
+}
+
+func p0Offer(id int64, price float64) vast.Offer {
+	return vast.Offer{ID: id, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: price, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900, MachineID: id * 10, HostID: id * 100}
+}
+
+func p0Mux(t *testing.T, offers []vast.Offer) *http.ServeMux {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/bundles/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(vast.SearchResponse{Offers: offers})
+	})
+	mux.HandleFunc("/api/v0/ssh/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode([]map[string]string{})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+	})
+	return mux
+}

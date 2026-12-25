@@ -166,9 +166,27 @@ func (c *Client) CreateInstance(offerID int64, req CreateRequest) (int64, error)
 		if msg == "" {
 			msg = "create instance returned no id"
 		}
-		return 0, fmt.Errorf("vast create failed: %s", msg)
+		return 0, &AmbiguousCreateError{Msg: msg}
 	}
 	return resp.NewContract, nil
+}
+
+// AmbiguousCreateError means the provider accepted create without a contract ID.
+// The rental may already exist and must be reconciled by label.
+type AmbiguousCreateError struct {
+	Msg string
+}
+
+func (e *AmbiguousCreateError) Error() string {
+	if e == nil || e.Msg == "" {
+		return "vast create returned no id"
+	}
+	return "vast create returned no id: " + e.Msg
+}
+
+func IsAmbiguousCreate(err error) bool {
+	var amb *AmbiguousCreateError
+	return errors.As(err, &amb)
 }
 
 func (c *Client) GetInstance(id int64) (*Instance, error) {
@@ -212,30 +230,45 @@ func (c *Client) ListInstances() ([]Instance, error) {
 		return nil, err
 	}
 	var wrap struct {
-		Instances []Instance `json:"instances"`
+		Instances *[]Instance `json:"instances"`
 	}
 	if err := json.Unmarshal(raw, &wrap); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("vast instances: malformed response")
 	}
-	return wrap.Instances, nil
+	if wrap.Instances == nil {
+		return nil, fmt.Errorf("vast instances: missing instances list")
+	}
+	return *wrap.Instances, nil
 }
 
 func (c *Client) DestroyInstance(id int64) error {
 	raw, err := c.do(http.MethodDelete, fmt.Sprintf("/api/v0/instances/%d/", id), nil)
 	if err != nil {
-		if IsGone(err) {
-			return nil
-		}
 		return err
 	}
 	var resp struct {
-		Success bool   `json:"success"`
+		Success *bool  `json:"success"`
 		Error   string `json:"error"`
 		Msg     string `json:"msg"`
 	}
-	_ = json.Unmarshal(raw, &resp)
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return fmt.Errorf("vast destroy: malformed response")
+	}
 	if resp.Error == "not_found" {
 		return nil
+	}
+	if resp.Success != nil && !*resp.Success {
+		msg := resp.Msg
+		if msg == "" {
+			msg = resp.Error
+		}
+		if msg == "" {
+			msg = "destroy rejected"
+		}
+		return fmt.Errorf("vast destroy failed: %s", msg)
 	}
 	return nil
 }
@@ -286,17 +319,20 @@ func IsAuthError(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "authentication failed")
 }
 
-// IsCreateRetryable reports an offer-specific create failure that should skip
-// this offer and try the next one. Auth errors are not retryable.
+// IsCreateRetryable reports a definitive offer-specific refusal. Ambiguous
+// creates, timeouts, rate limits, and auth errors are not retryable.
 func IsCreateRetryable(err error) bool {
-	if err == nil || IsAuthError(err) {
+	if err == nil || IsAuthError(err) || IsAmbiguousCreate(err) {
 		return false
 	}
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) {
-		return httpErr.Status >= 400 && httpErr.Status < 500
+		switch httpErr.Status {
+		case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusGone:
+			return true
+		}
 	}
-	return strings.Contains(strings.ToLower(err.Error()), "vast create failed")
+	return false
 }
 
 func redactSecret(s, secret string) string {

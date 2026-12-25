@@ -94,6 +94,13 @@ func TestUpRetriesNextOfferOnCreate400(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 55})
 	})
 	destroyed := false
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		if destroyed {
+			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: "vastly-test", ActualStatus: "exited"}}})
+	})
 	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			destroyed = true
@@ -174,12 +181,11 @@ func TestDownAllDestroysLabeled(t *testing.T) {
 	destroyed := map[int64]bool{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"instances": []vast.Instance{
-				{ID: 1, Label: "vastly-aaa", ActualStatus: "running"},
-				{ID: 2, Label: "other", ActualStatus: "running"},
-			},
-		})
+		list := []vast.Instance{{ID: 2, Label: "other", ActualStatus: "running"}}
+		if !destroyed[1] {
+			list = append([]vast.Instance{{ID: 1, Label: "vastly-aaa", ActualStatus: "running"}}, list...)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": list})
 	})
 	mux.HandleFunc("/api/v0/instances/1/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -231,6 +237,15 @@ func mockVast(t *testing.T, opt mockOpts) *httptest.Server {
 	})
 	mux.HandleFunc("/api/v0/asks/7/", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 55})
+	})
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		if destroyed {
+			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"instances": []vast.Instance{{ID: 55, Label: "vastly-test", ActualStatus: opt.status, DPHTotal: 0.42}},
+		})
 	})
 	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {

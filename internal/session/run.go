@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,11 +29,29 @@ import (
 )
 
 type Runtime struct {
-	Vast   *vast.Client
-	Stdout io.Writer
-	Stderr io.Writer
-	Stdin  io.Reader
+	Vast      *vast.Client
+	Stdout    io.Writer
+	Stderr    io.Writer
+	Stdin     io.Reader
+	Interrupt <-chan struct{} // optional test hook; nil uses OS signals only
 }
+
+type activeLease struct {
+	mu          sync.Mutex
+	label       string
+	id          int64
+	model       string
+	backend     string
+	apiKey      string
+	interrupted atomic.Bool
+	cancel      context.CancelFunc
+}
+
+type retryOfferError struct {
+	opt UpOptions
+}
+
+func (e retryOfferError) Error() string { return "retry next offer" }
 
 func (rt *Runtime) out() io.Writer {
 	if rt.Stdout != nil {
@@ -170,6 +191,46 @@ type UpOptions struct {
 }
 
 func (rt *Runtime) Up(opt UpOptions) error {
+	lease, stop := rt.beginLease()
+	defer stop()
+	for {
+		err := rt.upOnce(opt, lease)
+		var retry retryOfferError
+		if errors.As(err, &retry) {
+			if lease.interrupted.Load() {
+				return rt.finishInterrupt(lease)
+			}
+			opt = retry.opt
+			continue
+		}
+		if lease.interrupted.Load() && err == nil {
+			return rt.finishInterrupt(lease)
+		}
+		return err
+	}
+}
+
+func (rt *Runtime) beginLease() (*activeLease, func()) {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	lease := &activeLease{cancel: cancel}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			lease.interrupted.Store(true)
+		case <-rt.Interrupt:
+			lease.interrupted.Store(true)
+			cancel()
+		case <-done:
+		}
+	}()
+	return lease, func() {
+		close(done)
+		cancel()
+	}
+}
+
+func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
 	m := opt.Model
 	if opt.Backend != "" {
 		b, err := backend.Normalize(opt.Backend)
@@ -250,6 +311,19 @@ func (rt *Runtime) Up(opt UpOptions) error {
 		return err
 	}
 	label := vast.LabelFor(labelID)
+	lease.mu.Lock()
+	lease.label = label
+	lease.model = servedName(m)
+	lease.backend = m.Backend
+	lease.apiKey = apiKey
+	lease.id = 0
+	lease.mu.Unlock()
+	if err := Save(&State{Label: label, Model: servedName(m), Repo: m.Repo, Backend: m.Backend, APIKey: apiKey}); err != nil {
+		return err
+	}
+	if lease.interrupted.Load() {
+		return rt.finishInterrupt(lease)
+	}
 	ctx := ContextFor(m, opt.Context)
 	req := vast.CreateRequest{
 		Image:         backend.Image(m.Backend),
@@ -262,66 +336,54 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	}
 
 	id, err := rt.Vast.CreateInstance(offer.ID, req)
+	if lease.interrupted.Load() {
+		if id != 0 {
+			lease.setID(id)
+			_ = Save(&State{InstanceID: id, Label: label, Model: servedName(m), Repo: m.Repo, Backend: m.Backend, APIKey: apiKey})
+		}
+		return rt.finishInterrupt(lease)
+	}
 	if err != nil {
-		if vast.IsAuthError(err) {
-			return err
-		}
-		if vast.IsCreateRetryable(err) {
-			fmt.Fprintf(rt.out(), "offer %d create failed: %v\n", offer.ID, err)
-			return rt.retryNextHost(opt, f, offer, err.Error(), 0)
-		}
+		return rt.handleCreateFailure(opt, f, offer, lease, err)
+	}
+	lease.setID(id)
+	if err := Save(&State{InstanceID: id, Label: label, Model: servedName(m), Repo: m.Repo, Backend: m.Backend, APIKey: apiKey, DPHTotal: offer.DPHTotal}); err != nil {
+		_ = rt.destroyLease(lease, "state write failed")
 		return err
 	}
 	fmt.Fprintf(rt.out(), "instance:  %d (%s)\n", id, label)
 
-	destroyed := false
-	destroy := func(reason string) {
-		if destroyed {
-			return
-		}
-		destroyed = true
-		fmt.Fprintf(rt.err(), "destroying instance %d (%s)\n", id, reason)
-		if err := rt.Vast.DestroyInstance(id); err != nil {
-			if vast.IsGone(err) {
-				fmt.Fprintf(rt.err(), "instance %d already gone\n", id)
-			} else {
-				fmt.Fprintf(rt.err(), "warning: destroy failed: %v\n", err)
-			}
-			return
-		}
-		_ = rt.verifyGone(id)
-		_ = Clear()
+	destroy := func(reason string) error {
+		return rt.destroyLease(lease, reason)
 	}
-
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sig)
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-sig:
-			destroy("interrupt")
-			os.Exit(130)
-		case <-done:
-		}
-	}()
 
 	deadline := time.Now().Add(opt.Timeout)
 	stall := NewStallWatch(opt.PullStall, opt.PullTimeout)
+	if lease.interrupted.Load() {
+		return rt.finishInterrupt(lease)
+	}
 	inst, err := rt.waitRunning(id, deadline, stall, opt.Verbose)
+	if lease.interrupted.Load() {
+		return rt.finishInterrupt(lease)
+	}
 	if err != nil {
 		var stalled pullStallError
 		if errors.As(err, &stalled) {
 			_ = SaveHostMeasure(offer.MachineID, offer.HostID, 0)
-			destroy("image pull stalled")
+			if derr := destroy("image pull stalled"); derr != nil {
+				return derr
+			}
 			return rt.retryNextHost(opt, f, offer, stalled.Error(), 0)
 		}
-		destroy("failed to start")
+		if derr := destroy("failed to start"); derr != nil {
+			return derr
+		}
 		return err
 	}
 	if fatal := rt.fatalFromInstance(inst); fatal != "" {
-		destroy("fatal container error")
+		if derr := destroy("fatal container error"); derr != nil {
+			return derr
+		}
 		return fatalInstanceError(fatal)
 	}
 
@@ -339,25 +401,33 @@ func (rt *Runtime) Up(opt UpOptions) error {
 		baseURL = fmt.Sprintf("http://%s:%d/v1", host, port)
 	} else {
 		if inst.SSHHost == "" || inst.SSHPort == 0 {
-			destroy("missing ssh endpoint")
+			if derr := destroy("missing ssh endpoint"); derr != nil {
+				return derr
+			}
 			return fmt.Errorf("instance has no ssh host/port")
 		}
 		fmt.Fprintf(rt.out(), "ssh:       %s:%d\n", inst.SSHHost, inst.SSHPort)
 		client, err := sshx.WaitSSH(inst.SSHHost, inst.SSHPort, "root", kp.Signer, deadline)
 		if err != nil {
-			destroy("ssh failed")
+			if derr := destroy("ssh failed"); derr != nil {
+				return derr
+			}
 			return err
 		}
 		lp, err := sshx.FreePort()
 		if err != nil {
 			_ = client.Close()
-			destroy("local port")
+			if derr := destroy("local port"); derr != nil {
+				return derr
+			}
 			return err
 		}
 		tunnel, err = sshx.StartTunnel(client, lp, remotePort)
 		if err != nil {
 			_ = client.Close()
-			destroy("tunnel failed")
+			if derr := destroy("tunnel failed"); derr != nil {
+				return derr
+			}
 			return err
 		}
 		defer func() { _ = tunnel.Close() }()
@@ -387,16 +457,22 @@ func (rt *Runtime) Up(opt UpOptions) error {
 		var slow slowDownloadError
 		if errors.As(err, &slow) {
 			_ = SaveHostMeasure(offer.MachineID, offer.HostID, slow.MBps)
-			destroy("slow download")
+			if derr := destroy("slow download"); derr != nil {
+				return derr
+			}
 			return rt.retryNextHost(opt, f, offer, slow.Error(), slow.MBps)
 		}
 		var stalled pullStallError
 		if errors.As(err, &stalled) {
 			_ = SaveHostMeasure(offer.MachineID, offer.HostID, 0)
-			destroy("image pull stalled")
+			if derr := destroy("image pull stalled"); derr != nil {
+				return derr
+			}
 			return rt.retryNextHost(opt, f, offer, stalled.Error(), 0)
 		}
-		destroy("health check failed")
+		if derr := destroy("health check failed"); derr != nil {
+			return derr
+		}
 		return err
 	}
 	if sshForProgress != nil {
@@ -445,11 +521,15 @@ func (rt *Runtime) Up(opt UpOptions) error {
 		st.DPHTotal = inst.DPHTotal
 	}
 	if err := Save(st); err != nil {
-		destroy("state write failed")
+		if derr := destroy("state write failed"); derr != nil {
+			return derr
+		}
 		return err
 	}
 	if err := envfile.Write(opt.EnvPath, envfile.Endpoint{BaseURL: baseURL, APIKey: apiKey, Model: servedName(m)}); err != nil {
-		destroy("env write failed")
+		if derr := destroy("env write failed"); derr != nil {
+			return derr
+		}
 		return err
 	}
 
@@ -485,9 +565,10 @@ func (rt *Runtime) Up(opt UpOptions) error {
 			}
 		}
 	}()
-	<-sig
-	destroy("interrupt")
-	return nil
+	for !lease.interrupted.Load() {
+		time.Sleep(200 * time.Millisecond)
+	}
+	return rt.finishInterrupt(lease)
 }
 
 func servedName(m catalog.Model) string {
@@ -524,6 +605,95 @@ func (e pullStallError) Error() string {
 	return e.Reason
 }
 
+func (l *activeLease) setID(id int64) {
+	l.mu.Lock()
+	l.id = id
+	l.mu.Unlock()
+}
+
+func (rt *Runtime) finishInterrupt(lease *activeLease) error {
+	if err := rt.destroyLease(lease, "interrupt"); err != nil {
+		return err
+	}
+	return fmt.Errorf("interrupted")
+}
+
+func (rt *Runtime) handleCreateFailure(opt UpOptions, f vast.Filter, offer vast.Offer, lease *activeLease, createErr error) error {
+	if vast.IsAuthError(createErr) {
+		_ = Clear()
+		return createErr
+	}
+	if err := rt.reconcileLabel(lease); err != nil {
+		return err
+	}
+	lease.mu.Lock()
+	id := lease.id
+	lease.mu.Unlock()
+	if id != 0 {
+		if derr := rt.destroyLease(lease, "unresolved create"); derr != nil {
+			return derr
+		}
+		return fmt.Errorf("create was unresolved for offer %d: %v; rental was cleaned up", offer.ID, createErr)
+	}
+	if vast.IsCreateRetryable(createErr) {
+		_ = Clear()
+		fmt.Fprintf(rt.out(), "offer %d create failed: %v\n", offer.ID, createErr)
+		return rt.retryNextHost(opt, f, offer, createErr.Error(), 0)
+	}
+	_ = Clear()
+	return createErr
+}
+
+func (rt *Runtime) reconcileLabel(lease *activeLease) error {
+	lease.mu.Lock()
+	label := lease.label
+	id := lease.id
+	lease.mu.Unlock()
+	if id != 0 || label == "" {
+		return nil
+	}
+	list, err := rt.Vast.ListInstances()
+	if err != nil {
+		fmt.Fprintf(rt.err(), "could not look up instance labeled %s: %v; run vastly down or check the Vast console\n", label, err)
+		return fmt.Errorf("unresolved create for label %s: %v", label, err)
+	}
+	for _, inst := range list {
+		if inst.Label == label {
+			lease.setID(inst.ID)
+			_ = Save(&State{InstanceID: inst.ID, Label: label, Model: lease.model, Backend: lease.backend, APIKey: lease.apiKey})
+			return nil
+		}
+	}
+	return nil
+}
+
+func (rt *Runtime) destroyLease(lease *activeLease, reason string) error {
+	if err := rt.reconcileLabel(lease); err != nil {
+		return err
+	}
+	lease.mu.Lock()
+	id := lease.id
+	label := lease.label
+	lease.mu.Unlock()
+	if id == 0 {
+		_ = Clear()
+		return nil
+	}
+	fmt.Fprintf(rt.err(), "destroying instance %d (%s)\n", id, reason)
+	if err := rt.Vast.DestroyInstance(id); err != nil && !vast.IsGone(err) {
+		fmt.Fprintf(rt.err(), "destroy failed for instance %d: %v; run vastly down or check the Vast console\n", id, err)
+		_ = Save(&State{InstanceID: id, Label: label, Model: lease.model, Backend: lease.backend, APIKey: lease.apiKey})
+		return fmt.Errorf("destroy failed for instance %d: %w", id, err)
+	}
+	if err := rt.verifyGone(id); err != nil {
+		fmt.Fprintf(rt.err(), "%v\n", err)
+		_ = Save(&State{InstanceID: id, Label: label, Model: lease.model, Backend: lease.backend, APIKey: lease.apiKey})
+		return err
+	}
+	_ = Clear()
+	return nil
+}
+
 func (rt *Runtime) retryNextHost(opt UpOptions, f vast.Filter, offer vast.Offer, reason string, mbps float64) error {
 	next := opt.Attempt + 1
 	if next >= opt.MaxRetries {
@@ -556,7 +726,7 @@ func (rt *Runtime) retryNextHost(opt UpOptions, f vast.Filter, offer vast.Offer,
 	if offer.HostID != 0 {
 		retry.Filter.ExcludeHosts[offer.HostID] = true
 	}
-	return rt.Up(retry)
+	return retryOfferError{opt: retry}
 }
 
 func (rt *Runtime) showPull(prog *progressPrinter, inst *vast.Instance, verbose bool) {
@@ -598,6 +768,13 @@ func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.T
 	duFailed := false
 	loading := false
 	for time.Now().Before(deadline) {
+		if rt.Interrupt != nil {
+			select {
+			case <-rt.Interrupt:
+				return fmt.Errorf("interrupted")
+			default:
+			}
+		}
 		if inst, err := rt.Vast.GetInstance(id); err == nil {
 			lastInst = inst
 			if fatal := rt.fatalFromInstance(inst); fatal != "" {
@@ -702,6 +879,13 @@ func (rt *Runtime) waitRunning(id int64, deadline time.Time, stall *StallWatch, 
 	defer prog.done()
 	var lastInst *vast.Instance
 	for time.Now().Before(deadline) {
+		if rt.Interrupt != nil {
+			select {
+			case <-rt.Interrupt:
+				return nil, fmt.Errorf("interrupted")
+			default:
+			}
+		}
 		inst, err := rt.Vast.GetInstance(id)
 		if err != nil {
 			time.Sleep(5 * time.Second)
@@ -732,19 +916,41 @@ func (rt *Runtime) waitRunning(id int64, deadline time.Time, stall *StallWatch, 
 	return nil, fmt.Errorf("timed out waiting for instance %d", id)
 }
 
+var verifyGoneWait = 15 * time.Second
+
 func (rt *Runtime) verifyGone(id int64) error {
-	deadline := time.Now().Add(45 * time.Second)
+	deadline := time.Now().Add(verifyGoneWait)
+	var last error
 	for time.Now().Before(deadline) {
-		inst, err := rt.Vast.GetInstance(id)
+		gone, err := rt.instanceGone(id)
 		if err != nil {
+			last = err
+		} else if gone {
 			return nil
 		}
-		if inst == nil || inst.ActualStatus == "" {
-			return nil
-		}
-		time.Sleep(3 * time.Second)
+		time.Sleep(200 * time.Millisecond)
 	}
-	return fmt.Errorf("instance %d still present after destroy", id)
+	if last != nil {
+		return fmt.Errorf("could not verify instance %d deletion: %v; run vastly down or check the Vast console", id, last)
+	}
+	return fmt.Errorf("instance %d still present after destroy; run vastly down or check the Vast console", id)
+}
+
+func (rt *Runtime) instanceGone(id int64) (bool, error) {
+	list, err := rt.Vast.ListInstances()
+	if err != nil {
+		return false, err
+	}
+	for _, inst := range list {
+		if inst.ID != id {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(inst.ActualStatus), "destroyed") {
+			return true, nil
+		}
+		return false, nil
+	}
+	return true, nil
 }
 
 func (rt *Runtime) ensureSSHKey(pub string) error {
@@ -826,6 +1032,7 @@ func (rt *Runtime) Down(all bool) error {
 	_ = SignalUp()
 	list, err := rt.Vast.ListInstances()
 	if err != nil {
+		fmt.Fprintf(rt.err(), "could not verify instances: %v; run vastly down or check the Vast console\n", err)
 		return err
 	}
 	st, _ := Load()
@@ -838,6 +1045,12 @@ func (rt *Runtime) Down(all bool) error {
 		}
 	} else if st != nil && st.InstanceID != 0 {
 		ids = append(ids, st.InstanceID)
+	} else if st != nil && st.Label != "" {
+		for _, inst := range list {
+			if inst.Label == st.Label {
+				ids = append(ids, inst.ID)
+			}
+		}
 	} else {
 		for _, inst := range list {
 			if vast.IsVastlyLabel(inst.Label) {
@@ -855,12 +1068,9 @@ func (rt *Runtime) Down(all bool) error {
 	}
 	for _, id := range ids {
 		fmt.Fprintf(rt.out(), "destroying %d\n", id)
-		if err := rt.Vast.DestroyInstance(id); err != nil {
-			if vast.IsGone(err) {
-				fmt.Fprintf(rt.out(), "instance %d already gone\n", id)
-			} else {
-				return err
-			}
+		if err := rt.Vast.DestroyInstance(id); err != nil && !vast.IsGone(err) {
+			fmt.Fprintf(rt.err(), "destroy failed for instance %d: %v; run vastly down or check the Vast console\n", id, err)
+			return err
 		}
 		if err := rt.verifyGone(id); err != nil {
 			return err
