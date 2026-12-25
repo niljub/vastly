@@ -148,20 +148,52 @@ func All() ([]Model, error) {
 }
 
 func Lookup(name string) (Model, error) {
+	return LookupSpec(name, "")
+}
+
+func LookupSpec(name, quant string) (Model, error) {
 	all, err := All()
 	if err != nil {
 		return Model{}, err
 	}
 	want := strings.ToLower(strings.TrimSpace(name))
+	quant = strings.TrimSpace(quant)
 	for _, m := range all {
-		if strings.ToLower(m.Name) == want || strings.ToLower(m.Repo) == want {
+		if strings.ToLower(m.Name) == want {
+			if quant != "" && m.Quant != "" && !strings.EqualFold(m.Quant, quant) {
+				return Model{}, fmt.Errorf("model %s is quant %s, not %s", m.Name, m.Quant, quant)
+			}
 			return m, nil
 		}
+	}
+	var matches []Model
+	for _, m := range all {
+		if strings.ToLower(m.Repo) == want && (quant == "" || strings.EqualFold(m.Quant, quant)) {
+			matches = append(matches, m)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], nil
+	}
+	if len(matches) > 1 {
+		return Model{}, fmt.Errorf("repo %s has several entries; pass --quant", name)
 	}
 	return Model{}, fmt.Errorf("unknown model %q (run vastly models)", name)
 }
 
+func ReservedName(name string) bool {
+	for _, m := range Defaults() {
+		if strings.EqualFold(m.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
 func Add(m Model) error {
+	if ReservedName(m.Name) {
+		return fmt.Errorf("name %q is reserved for a shipped model", m.Name)
+	}
 	user, err := LoadUser()
 	if err != nil {
 		return err
@@ -201,6 +233,14 @@ func ShortName(repo string) string {
 		base = strings.TrimSuffix(base, suf)
 	}
 	return base
+}
+
+func Alias(repo, quant string) string {
+	base := ShortName(repo)
+	if strings.TrimSpace(quant) == "" {
+		return base
+	}
+	return base + "-" + strings.ToLower(strings.TrimSpace(quant))
 }
 
 func DownloadBytes(m Model) int64 {

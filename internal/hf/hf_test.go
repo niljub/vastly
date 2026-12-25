@@ -24,6 +24,13 @@ func TestTreeFollowsPagination(t *testing.T) {
 	}
 }
 
+func TestBF16QuantBeforeF16(t *testing.T) {
+	tiers := ListQuantTiers([]TreeEntry{{Type: "file", Path: "model-BF16.gguf", Size: 1}})
+	if len(tiers) != 1 || tiers[0].Name != "BF16" {
+		t.Fatalf("%+v", tiers)
+	}
+}
+
 func TestRequireCompleteShards(t *testing.T) {
 	if err := RequireCompleteShards([]string{"m-00001-of-00002.gguf"}); err == nil {
 		t.Fatal("expected missing shard error")

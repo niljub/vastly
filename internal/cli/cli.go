@@ -152,6 +152,9 @@ func addModel(input, name, quant string, context int) error {
 			return fmt.Errorf("unknown quant %q", quant)
 		}
 		m.Quant = tier.Name
+		if name == "" {
+			m.Name = catalog.Alias(repo, tier.Name)
+		}
 		m.FileBytes = tier.Bytes
 		m.HFFile = hf.FirstShard(tier.Files)
 		for _, f := range tier.Files {
@@ -213,6 +216,9 @@ func addModel(input, name, quant string, context int) error {
 	}
 	if m.MaxContext > 0 && m.DefaultContext > m.MaxContext {
 		m.DefaultContext = m.MaxContext
+	}
+	if catalog.ReservedName(m.Name) {
+		return fmt.Errorf("name %q is reserved for a shipped model", m.Name)
 	}
 	if existing, ok := catalog.FindExisting(m.Repo, m.Quant); ok {
 		return fmt.Errorf("model already exists as %s (%s %s)", existing.Name, existing.Repo, existing.Quant)
@@ -298,12 +304,13 @@ func priceCmd() *cobra.Command {
 	var backendOverride string
 	var flags offerFlags
 	var disk int
+	var quant string
 	cmd := &cobra.Command{
 		Use:   "price <model>",
 		Short: "Show the live Vast.ai price range for a model",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			m, err := catalog.Lookup(args[0])
+			m, err := catalog.LookupSpec(args[0], quant)
 			if err != nil {
 				return err
 			}
@@ -346,6 +353,7 @@ func priceCmd() *cobra.Command {
 	cmd.Flags().Float64Var(&maxPrice, "max-price", config.DefaultMaxPrice, "max $/hr including storage")
 	cmd.Flags().StringVar(&backendOverride, "backend", "", "vllm or llamacpp")
 	cmd.Flags().IntVar(&disk, "disk", 0, "requested disk size in GB (0 = automatic)")
+	cmd.Flags().StringVar(&quant, "quant", "", "quant tier when the argument is a repo with several entries")
 	addOfferFlags(cmd, &flags)
 	return cmd
 }
@@ -362,12 +370,13 @@ func upCmd() *cobra.Command {
 	var verbose bool
 	var pullStall time.Duration
 	var pullTimeout time.Duration
+	var quant string
 	cmd := &cobra.Command{
 		Use:   "up <model>",
 		Short: "Rent a GPU, serve the model, write .env, keep the tunnel open",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			m, err := catalog.Lookup(args[0])
+			m, err := catalog.LookupSpec(args[0], quant)
 			if err != nil {
 				return err
 			}
@@ -415,6 +424,7 @@ func upCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&verbose, "verbose", false, "show raw image-pull and container status output")
 	cmd.Flags().DurationVar(&pullStall, "pull-stall", 7*time.Minute, "switch hosts if image status stops changing for this long")
 	cmd.Flags().DurationVar(&pullTimeout, "pull-timeout", 12*time.Minute, "switch hosts if the image pull lasts longer than this")
+	cmd.Flags().StringVar(&quant, "quant", "", "quant tier when the argument is a repo with several entries")
 	addOfferFlags(cmd, &flags)
 	return cmd
 }

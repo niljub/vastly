@@ -151,7 +151,7 @@ func quantFromFilename(name string) string {
 		"UD-Q3_K_XL", "UD-Q2_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_XS",
 		"Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "Q3_K_M", "Q3_K_S",
 		"Q2_K", "IQ4_XS", "IQ4_NL", "IQ3_M", "IQ3_XXS", "IQ2_M", "IQ2_XS", "IQ2_XXS",
-		"F16", "BF16", "F32",
+		"BF16", "F16", "F32",
 	}
 	for _, n := range needles {
 		if strings.Contains(upper, n) {
