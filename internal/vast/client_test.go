@@ -115,6 +115,22 @@ func TestCreateRejectedResponseDoesNotReturnID(t *testing.T) {
 	}
 }
 
+func TestProviderErrorRedactsCanaryKey(t *testing.T) {
+	const canary = "vast-canary-secret-key"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"msg":"bad key vast-canary-secret-key"}`))
+	}))
+	defer srv.Close()
+	_, err := New(srv.URL, canary).CreateInstance(1, CreateRequest{Image: "img"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), canary) {
+		t.Fatalf("canary leaked: %v", err)
+	}
+}
+
 func TestCreateAuthErrorIsNotRetryable(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
