@@ -47,6 +47,38 @@ func WaitModelsOnce(baseURL, apiKey string) error {
 	return fmt.Errorf("health HTTP %d", resp.StatusCode)
 }
 
+func Warmup(baseURL, apiKey, model string) error {
+	url := strings.TrimRight(baseURL, "/")
+	if !strings.HasSuffix(url, "/v1") {
+		url += "/v1"
+	}
+	payload := map[string]any{
+		"model": model,
+		"messages": []map[string]string{
+			{"role": "user", "content": "Reply with the word pong."},
+		},
+		"max_tokens": 8,
+	}
+	b, _ := json.Marshal(payload)
+	req, err := http.NewRequest(http.MethodPost, url+"/chat/completions", bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 90 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("warmup HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 func ToolCallCheck(baseURL, apiKey, model string) error {
 	url := strings.TrimRight(baseURL, "/")
 	if !strings.HasSuffix(url, "/v1") {

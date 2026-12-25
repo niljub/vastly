@@ -71,6 +71,20 @@ func TestDefaultRankIgnoresDatacenter(t *testing.T) {
 	}
 }
 
+func TestHostETADiffersByHost(t *testing.T) {
+	slow := goodOffer(1, "RTX 3090", 0.20, 20, 900, 400, 860)
+	fast := goodOffer(2, "A100", 0.80, 80, 900, 1600, 800)
+	fast.Datacenter = true
+	a := ConservativeETA(36_000_000_000, HostDownloadMBps(slow, 0))
+	b := ConservativeETA(36_000_000_000, HostDownloadMBps(fast, 0))
+	if a == b {
+		t.Fatalf("expected different host ETAs, both %s", a)
+	}
+	if HostDownloadMBps(fast, 55) != 55 {
+		t.Fatal("measured speed should win")
+	}
+}
+
 func TestDownloadETA(t *testing.T) {
 	got := ConservativeETA(36_000_000_000, 0)
 	// 36 GB at a conservative 20 MB/s is 30 minutes, not the advertised ~44s.

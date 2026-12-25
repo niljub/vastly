@@ -47,6 +47,7 @@ func Onstart(m catalog.Model, context int, apiKey, hfToken string, bindAll bool)
 		b.WriteString("export HF_TOKEN=" + shellQuote(hfToken) + "\n")
 		b.WriteString("export HUGGING_FACE_HUB_TOKEN=" + shellQuote(hfToken) + "\n")
 	}
+	b.WriteString(watchdogScript())
 	b.WriteString("export HF_HUB_ENABLE_HF_TRANSFER=1\n")
 	b.WriteString("python3 -m pip install -q hf_transfer >/dev/null 2>&1 || pip install -q hf_transfer >/dev/null 2>&1 || true\n")
 	if m.Backend == backend.VLLM {
@@ -63,7 +64,7 @@ func Onstart(m catalog.Model, context int, apiKey, hfToken string, bindAll bool)
 	b.WriteString("download() {\n")
 	b.WriteString("  url=\"$1\"; dest=\"$2\"\n")
 	b.WriteString("  if command -v aria2c >/dev/null 2>&1; then\n")
-	b.WriteString("    aria2c -x16 -s16 -k1M --allow-overwrite=true --auto-file-renaming=false -d \"$(dirname \"$dest\")\" -o \"$(basename \"$dest\")\" \"$url\" && return 0\n")
+	b.WriteString("    aria2c -x16 -s16 -k1M --file-allocation=none --allow-overwrite=true --auto-file-renaming=false -d \"$(dirname \"$dest\")\" -o \"$(basename \"$dest\")\" \"$url\" && return 0\n")
 	b.WriteString("  fi\n")
 	b.WriteString("  curl -L --fail --retry 3 -o \"$dest\" \"$url\"\n")
 	b.WriteString("}\n")
@@ -85,6 +86,26 @@ func Onstart(m catalog.Model, context int, apiKey, hfToken string, bindAll bool)
 		shellQuote(m.Repo), shellQuote(m.HFFile), context, host, port, shellQuote(apiKey))
 	b.WriteString("fi\n")
 	return b.String()
+}
+
+func watchdogScript() string {
+	return `touch /tmp/vastly-heartbeat
+(
+  while true; do
+    sleep 30
+    if [ -f /tmp/vastly-heartbeat ]; then
+      now=$(date +%s)
+      mt=$(stat -c %Y /tmp/vastly-heartbeat 2>/dev/null || echo "$now")
+      if [ $((now-mt)) -gt 900 ]; then
+        if [ -n "${CONTAINER_API_KEY:-}" ] && [ -n "${CONTAINER_ID:-}" ]; then
+          curl -fsS -X DELETE -H "Authorization: Bearer $CONTAINER_API_KEY" "https://console.vast.ai/api/v0/instances/${CONTAINER_ID}/" >/dev/null 2>&1 || true
+        fi
+        exit 0
+      fi
+    fi
+  done
+) &
+`
 }
 
 func filepathBase(p string) string {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -121,6 +122,9 @@ func PrintPrice(w io.Writer, m catalog.Model, est vram.Estimate, pr vast.PriceRa
 	fmt.Fprintf(w, "cheapest:  $%.3f/hr  ready ~%s%s\n", pr.Cheapest, vast.FormatETA(pr.CheapestETA), dcMark(pr.CheapestOffer))
 	fmt.Fprintf(w, "typical:   $%.3f/hr  ready ~%s%s\n", pr.Typical, vast.FormatETA(pr.TypicalETA), dcMark(typicalOffer(pr)))
 	fmt.Fprintf(w, "fastest:   $%.3f/hr  ready ~%s%s\n", pr.Fastest, vast.FormatETA(pr.FastestETA), dcMark(fastestOffer(pr)))
+	if pr.ETALow > 0 && pr.ETAHigh > pr.ETALow {
+		fmt.Fprintf(w, "ready eta: %s-%s (conservative, host-specific)\n", vast.FormatETA(pr.ETALow), vast.FormatETA(pr.ETAHigh))
+	}
 	if pr.ChosenOffer.ID != 0 {
 		fmt.Fprintf(w, "chosen:    offer %d  $%.3f/hr%s\n", pr.ChosenOffer.ID, pr.ChosenOffer.DPHTotal, dcMark(pr.ChosenOffer))
 	}
@@ -400,6 +404,9 @@ func (rt *Runtime) Up(opt UpOptions) error {
 		}
 	}
 	fmt.Fprintf(rt.out(), "health:    ok\n")
+	if err := Warmup(baseURL, apiKey, servedName(m)); err != nil {
+		fmt.Fprintf(rt.err(), "warning: warmup: %v\n", err)
+	}
 	if err := ToolCallCheck(baseURL, apiKey, servedName(m)); err != nil {
 		fmt.Fprintf(rt.err(), "warning: %v\n", err)
 	} else {
@@ -449,6 +456,22 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	if !opt.Hold {
 		return nil
 	}
+	stopBeat := make(chan struct{})
+	defer close(stopBeat)
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopBeat:
+				return
+			case <-t.C:
+				if tunnel != nil {
+					_, _ = sshx.Run(tunnel.Client(), "touch /tmp/vastly-heartbeat", 5*time.Second)
+				}
+			}
+		}
+	}()
 	<-sig
 	destroy("interrupt")
 	return nil
@@ -480,8 +503,7 @@ func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.T
 	total := catalog.DownloadBytes(m)
 	var prevBytes int64
 	var prevAt time.Time
-	var measureStart time.Time
-	var measureBase int64
+	tracker := NewSpeedTracker()
 	duFailed := false
 	loading := false
 	for time.Now().Before(deadline) {
@@ -503,6 +525,9 @@ func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.T
 		} else {
 			last = err
 		}
+		if client != nil {
+			_, _ = sshx.Run(client, "touch /tmp/vastly-heartbeat", 5*time.Second)
+		}
 		if client != nil && !duFailed && total > 0 {
 			n, err := measureDownload(client)
 			if err != nil {
@@ -518,15 +543,9 @@ func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.T
 					}
 				}
 				prevBytes, prevAt = n, now
-				if measureStart.IsZero() && n > 0 {
-					measureStart = now
-					measureBase = n
-				}
-				if !measureStart.IsZero() && now.Sub(measureStart) >= 75*time.Second {
-					slow, mbps := SlowDownload(now.Sub(measureStart), n-measureBase, total-measureBase, minMBps, maxETA)
-					if slow {
-						return slowDownloadError{MBps: mbps}
-					}
+				tracker.Observe(now, n)
+				if slow, mbps := tracker.Slow(minMBps, maxETA, total-n); slow {
+					return slowDownloadError{MBps: mbps}
 				}
 				if n+50_000_000 >= total { // within 50 MB of the catalog size
 					loading = true
@@ -670,8 +689,32 @@ func (rt *Runtime) Status() error {
 	}
 	if n == 0 {
 		fmt.Fprintf(rt.out(), "no vastly instances\n")
+		return nil
+	}
+	if !upProcessAlive() {
+		fmt.Fprintf(rt.out(), "warning: no running local up process; a vastly instance may be orphaned. Run vastly down.\n")
 	}
 	return nil
+}
+
+func upProcessAlive() bool {
+	path, err := pidPath()
+	if err != nil {
+		return false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	if pid <= 0 {
+		return false
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	return proc.Signal(syscall.Signal(0)) == nil
 }
 
 func (rt *Runtime) Down(all bool) error {

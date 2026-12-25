@@ -102,6 +102,29 @@ func FilterOffers(offers []Offer, f Filter) []Offer {
 
 const conservativeMBps = 20.0
 
+// HostDownloadMBps is a conservative host-specific estimate. Advertised inet_down is not trusted.
+func HostDownloadMBps(o Offer, measuredMBps float64) float64 {
+	if measuredMBps > 0 {
+		return measuredMBps
+	}
+	mbps := 12.0
+	if o.IsDatacenter() {
+		mbps = 28.0
+	}
+	bw := o.GPUMemBW
+	if bw <= 0 {
+		bw = 400
+	}
+	factor := bw / 800
+	if factor < 0.6 {
+		factor = 0.6
+	}
+	if factor > 1.8 {
+		factor = 1.8
+	}
+	return mbps * factor
+}
+
 // ConservativeETA ignores advertised inet_down, which live tests showed is unreliable.
 func ConservativeETA(modelBytes int64, measuredMBps float64) time.Duration {
 	mbps := conservativeMBps
@@ -139,7 +162,7 @@ func FormatETA(d time.Duration) string {
 
 // RankScore mixes price and host quality. Lower is better. Advertised inet_down is ignored.
 func RankScore(o Offer, modelBytes int64, measuredMBps float64) float64 {
-	etaMin := ConservativeETA(modelBytes, measuredMBps).Minutes()
+	etaMin := ConservativeETA(modelBytes, HostDownloadMBps(o, measuredMBps)).Minutes()
 	rel := o.ReliabilityScore()
 	if rel <= 0 {
 		rel = 0.9
@@ -199,6 +222,8 @@ type PriceRange struct {
 	CheapestETA   time.Duration
 	TypicalETA    time.Duration
 	FastestETA    time.Duration
+	ETALow        time.Duration
+	ETAHigh       time.Duration
 	CheapestOffer Offer
 	ChosenOffer   Offer
 }
@@ -233,14 +258,26 @@ func SummarizePricesOpts(offers []Offer, opt RankOpts) PriceRange {
 		}
 	}
 	chosen, _ := BestOfferOpts(offers, opt)
+	low, high := time.Duration(0), time.Duration(0)
+	for _, o := range offers {
+		eta := ConservativeETA(opt.ModelBytes, HostDownloadMBps(o, measuredFor(o, opt.MeasuredMBps)))
+		if low == 0 || eta < low {
+			low = eta
+		}
+		if eta > high {
+			high = eta
+		}
+	}
 	return PriceRange{
 		Count:         len(offers),
 		Cheapest:      cheapest.DPHTotal,
 		Typical:       typicalPrice,
 		Fastest:       fastest.DPHTotal,
-		CheapestETA:   ConservativeETA(opt.ModelBytes, measuredFor(cheapest, opt.MeasuredMBps)),
-		TypicalETA:    ConservativeETA(opt.ModelBytes, measuredFor(typical, opt.MeasuredMBps)),
-		FastestETA:    ConservativeETA(opt.ModelBytes, measuredFor(fastest, opt.MeasuredMBps)),
+		CheapestETA:   ConservativeETA(opt.ModelBytes, HostDownloadMBps(cheapest, measuredFor(cheapest, opt.MeasuredMBps))),
+		TypicalETA:    ConservativeETA(opt.ModelBytes, HostDownloadMBps(typical, measuredFor(typical, opt.MeasuredMBps))),
+		FastestETA:    ConservativeETA(opt.ModelBytes, HostDownloadMBps(fastest, measuredFor(fastest, opt.MeasuredMBps))),
+		ETALow:        low,
+		ETAHigh:       high,
 		CheapestOffer: cheapest,
 		ChosenOffer:   chosen,
 	}
