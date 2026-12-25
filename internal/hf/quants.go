@@ -1,10 +1,53 @@
 package hf
 
 import (
+	"fmt"
 	"path"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
+
+var shardRE = regexp.MustCompile(`(?i)-(\d+)-of-(\d+)\.gguf$`)
+
+func RequireCompleteShards(paths []string) error {
+	type fam struct {
+		total int
+		seen  map[int]bool
+	}
+	fams := map[string]*fam{}
+	for _, p := range paths {
+		base := path.Base(p)
+		m := shardRE.FindStringSubmatch(base)
+		if m == nil {
+			continue
+		}
+		idx, _ := strconv.Atoi(m[1])
+		total, _ := strconv.Atoi(m[2])
+		if total <= 1 {
+			continue
+		}
+		key := shardRE.ReplaceAllString(base, "")
+		f := fams[key]
+		if f == nil {
+			f = &fam{total: total, seen: map[int]bool{}}
+			fams[key] = f
+		}
+		if f.total != total {
+			return fmt.Errorf("inconsistent GGUF shard count for %s", base)
+		}
+		f.seen[idx] = true
+	}
+	for key, f := range fams {
+		for i := 1; i <= f.total; i++ {
+			if !f.seen[i] {
+				return fmt.Errorf("incomplete GGUF shard set %s: missing %05d of %05d", key, i, f.total)
+			}
+		}
+	}
+	return nil
+}
 
 type QuantTier struct {
 	Name  string

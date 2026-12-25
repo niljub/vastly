@@ -38,6 +38,13 @@ func TestOnstartLlamaAndVLLM(t *testing.T) {
 	if !strings.Contains(Onstart(v, 8192, "vk", "", false), "HF_HUB_ENABLE_HF_TRANSFER") {
 		t.Fatal("vllm should enable hf_transfer")
 	}
+	gTok := Onstart(g, 8192, "vk-secret", "hf_xxx", false)
+	if !strings.Contains(gTok, `Authorization: Bearer $HF_TOKEN`) {
+		t.Fatal("gguf download should send HF_TOKEN")
+	}
+	if strings.Contains(gTok, "hf_xxx") && !strings.Contains(gTok, "export HF_TOKEN=") {
+		t.Fatal("token should only appear as the exported env assignment")
+	}
 	s = Onstart(v, 8192, "vk-secret", "hf_xxx", true)
 	if !strings.Contains(s, "--enable-auto-tool-choice") || !strings.Contains(s, "hermes") {
 		t.Fatal(s)

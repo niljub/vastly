@@ -63,10 +63,18 @@ func Onstart(m catalog.Model, context int, apiKey, hfToken string, bindAll bool)
 	b.WriteString("mkdir -p /models\n")
 	b.WriteString("download() {\n")
 	b.WriteString("  url=\"$1\"; dest=\"$2\"\n")
+	auth := ""
+	if hfToken != "" {
+		auth = " --header=\"Authorization: Bearer $HF_TOKEN\""
+	}
 	b.WriteString("  if command -v aria2c >/dev/null 2>&1; then\n")
-	b.WriteString("    aria2c -x16 -s16 -k1M --file-allocation=none --allow-overwrite=true --auto-file-renaming=false -d \"$(dirname \"$dest\")\" -o \"$(basename \"$dest\")\" \"$url\" && return 0\n")
+	b.WriteString("    aria2c -x16 -s16 -k1M --file-allocation=none --allow-overwrite=true --auto-file-renaming=false" + auth + " -d \"$(dirname \"$dest\")\" -o \"$(basename \"$dest\")\" \"$url\" && return 0\n")
 	b.WriteString("  fi\n")
-	b.WriteString("  curl -L --fail --retry 3 -o \"$dest\" \"$url\"\n")
+	curlAuth := ""
+	if hfToken != "" {
+		curlAuth = " -H \"Authorization: Bearer $HF_TOKEN\""
+	}
+	b.WriteString("  curl -L --fail --retry 3" + curlAuth + " -o \"$dest\" \"$url\"\n")
 	b.WriteString("}\n")
 	for _, f := range files {
 		url := "https://huggingface.co/" + m.Repo + "/resolve/main/" + f

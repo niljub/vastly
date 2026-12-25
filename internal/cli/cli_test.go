@@ -12,6 +12,39 @@ import (
 	"github.com/niljub/vastly/internal/vast"
 )
 
+func tinyGGUF() []byte {
+	var b []byte
+	putU32 := func(v uint32) {
+		b = append(b, byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
+	}
+	putU64 := func(v uint64) {
+		for i := 0; i < 8; i++ {
+			b = append(b, byte(v>>(8*i)))
+		}
+	}
+	putStr := func(s string) {
+		putU64(uint64(len(s)))
+		b = append(b, s...)
+	}
+	b = append(b, []byte("GGUF")...)
+	putU32(3)
+	putU64(0)
+	putU64(4)
+	putStr("general.architecture")
+	putU32(8)
+	putStr("qwen2")
+	putStr("qwen2.block_count")
+	putU32(4)
+	putU32(28)
+	putStr("qwen2.attention.head_count_kv")
+	putU32(4)
+	putU32(4)
+	putStr("qwen2.attention.key_length")
+	putU32(4)
+	putU32(128)
+	return b
+}
+
 func TestHelpAndModelsOffline(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("VASTLY_CONFIG_DIR", dir)
@@ -43,6 +76,11 @@ func TestPriceDryRunWithMocks(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	t.Setenv("VASTLY_VAST_URL", srv.URL)
+	hfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"SC117/Qwen4-35B-A3B-abliterated-UD-GGUF","gated":false}`))
+	}))
+	defer hfSrv.Close()
+	t.Setenv("VASTLY_HF_URL", hfSrv.URL)
 
 	old := os.Stdout
 	r, w, _ := os.Pipe()
@@ -137,7 +175,7 @@ func TestModelsAddNonTTYQuantAndDuplicate(t *testing.T) {
 		]`))
 	})
 	mux2.HandleFunc("/org/Demo-GGUF/resolve/main/Q4_K_M/m.gguf", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write(tinyGGUF())
 	})
 	srv2 := httptest.NewServer(mux2)
 	defer srv2.Close()

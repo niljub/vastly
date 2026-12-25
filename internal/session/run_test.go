@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -24,6 +25,16 @@ func TestPriceRejectsUnknownWeightSize(t *testing.T) {
 	if est.WeightBytes != 32<<30 {
 		t.Fatalf("expected file bytes fallback, got %d", est.WeightBytes)
 	}
+}
+
+func TestMain(m *testing.M) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"mock","gated":false}`))
+	}))
+	_ = os.Setenv("VASTLY_HF_URL", srv.URL)
+	code := m.Run()
+	srv.Close()
+	os.Exit(code)
 }
 
 func TestPriceWithMockVast(t *testing.T) {

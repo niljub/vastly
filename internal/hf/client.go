@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -121,11 +122,54 @@ func (c *Client) Model(repo string) (*ModelInfo, error) {
 }
 
 func (c *Client) Tree(repo string) ([]TreeEntry, error) {
-	var entries []TreeEntry
-	if err := c.getJSON("/api/models/"+repo+"/tree/main?recursive=true", &entries); err != nil {
-		return nil, err
+	next := c.BaseURL + "/api/models/" + repo + "/tree/main?recursive=true"
+	var all []TreeEntry
+	for next != "" {
+		body, link, err := c.getURL(next)
+		if err != nil {
+			return nil, err
+		}
+		var page []TreeEntry
+		if err := json.Unmarshal(body, &page); err != nil {
+			return nil, fmt.Errorf("decode huggingface response: %w", err)
+		}
+		all = append(all, page...)
+		next = nextLink(link, c.BaseURL)
 	}
-	return entries, nil
+	return all, nil
+}
+
+func IsGated(info *ModelInfo) bool {
+	if info == nil || info.Gated == nil {
+		return false
+	}
+	switch v := info.Gated.(type) {
+	case bool:
+		return v
+	case string:
+		s := strings.ToLower(strings.TrimSpace(v))
+		return s != "" && s != "false"
+	default:
+		return false
+	}
+}
+
+func RequireAccess(repo, token string) error {
+	info, err := New(configHFBase(), token).Model(repo)
+	if err != nil {
+		return err
+	}
+	if IsGated(info) && strings.TrimSpace(token) == "" {
+		return fmt.Errorf("%s is gated; set HF_TOKEN before pricing or renting", repo)
+	}
+	return nil
+}
+
+func configHFBase() string {
+	if u := strings.TrimSpace(os.Getenv("VASTLY_HF_URL")); u != "" {
+		return strings.TrimRight(u, "/")
+	}
+	return "https://huggingface.co"
 }
 
 func (c *Client) Config(repo string) (*ConfigJSON, error) {
@@ -154,9 +198,18 @@ func (c *Client) GetRange(path string, start, end int64) ([]byte, error) {
 }
 
 func (c *Client) get(path string, extra http.Header) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, c.BaseURL+path, nil)
+	body, _, err := c.getURLExtra(c.BaseURL+path, extra)
+	return body, err
+}
+
+func (c *Client) getURL(rawURL string) ([]byte, string, error) {
+	return c.getURLExtra(rawURL, nil)
+}
+
+func (c *Client) getURLExtra(rawURL string, extra http.Header) ([]byte, string, error) {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
@@ -168,23 +221,48 @@ func (c *Client) get(path string, extra http.Header) ([]byte, error) {
 	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("huggingface denied access to %s (gated or private models need HF_TOKEN)", path)
+		return nil, "", fmt.Errorf("huggingface denied access to %s (gated or private models need HF_TOKEN)", rawURL)
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("huggingface path not found: %s", path)
+		return nil, "", fmt.Errorf("huggingface path not found: %s", rawURL)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("huggingface HTTP %d for %s", resp.StatusCode, path)
+		return nil, "", fmt.Errorf("huggingface HTTP %d for %s", resp.StatusCode, rawURL)
 	}
-	return body, nil
+	return body, resp.Header.Get("Link"), nil
+}
+
+func nextLink(link, base string) string {
+	for _, part := range strings.Split(link, ",") {
+		part = strings.TrimSpace(part)
+		if !strings.Contains(part, `rel="next"`) && !strings.Contains(part, "rel=next") {
+			continue
+		}
+		start := strings.Index(part, "<")
+		end := strings.Index(part, ">")
+		if start < 0 || end <= start {
+			continue
+		}
+		raw := part[start+1 : end]
+		u, err := url.Parse(raw)
+		if err != nil {
+			return ""
+		}
+		baseURL, err := url.Parse(base)
+		if err != nil || u.Host != baseURL.Host {
+			return ""
+		}
+		return raw
+	}
+	return ""
 }
 
 func HasGGUF(info *ModelInfo, tree []TreeEntry) bool {

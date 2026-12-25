@@ -157,17 +157,25 @@ func addModel(input, name, quant string, context int) error {
 		for _, f := range tier.Files {
 			m.Files = append(m.Files, f.Path)
 		}
+		if err := hf.RequireCompleteShards(m.Files); err != nil {
+			return err
+		}
 		if info.GGUF != nil {
 			m.Architecture = info.GGUF.Architecture
 		}
-		if meta, err := client.ReadGGUFMeta(repo, m.HFFile); err == nil && meta != nil {
-			if meta.Architecture != "" {
-				m.Architecture = meta.Architecture
-			}
-			m.Layers = meta.Layers
-			m.KVHeads = meta.KVHeads
-			m.HeadDim = meta.HeadDim
-			m.MaxContext = meta.MaxContext
+		meta, err := client.ReadGGUFMeta(repo, m.HFFile)
+		if err != nil {
+			return fmt.Errorf("could not read GGUF metadata for %s: %w", m.HFFile, err)
+		}
+		if meta.Architecture != "" {
+			m.Architecture = meta.Architecture
+		}
+		m.Layers = meta.Layers
+		m.KVHeads = meta.KVHeads
+		m.HeadDim = meta.HeadDim
+		m.MaxContext = meta.MaxContext
+		if m.Layers <= 0 || m.KVHeads <= 0 || m.HeadDim <= 0 {
+			return fmt.Errorf("GGUF metadata for %s is missing layer or head dimensions", m.HFFile)
 		}
 	} else {
 		cfg, err := client.Config(repo)
@@ -198,6 +206,9 @@ func addModel(input, name, quant string, context int) error {
 			m.FileBytes = weightBytes
 		} else if info.Safetensors != nil && info.Safetensors.TotalFileSize > 0 {
 			m.FileBytes = info.Safetensors.TotalFileSize
+		}
+		if m.FileBytes <= 0 && m.ParamCount <= 0 {
+			return fmt.Errorf("could not determine weight size for %s", repo)
 		}
 	}
 	if m.MaxContext > 0 && m.DefaultContext > m.MaxContext {
@@ -304,6 +315,12 @@ func priceCmd() *cobra.Command {
 				if b != "" {
 					m.Backend = b
 				}
+			}
+			if err := hf.RequireAccess(m.Repo, config.HFToken()); err != nil {
+				return err
+			}
+			if err := hf.RequireCompleteShards(m.Files); err != nil {
+				return err
 			}
 			rt, err := runtime()
 			if err != nil {

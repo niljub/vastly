@@ -4,8 +4,48 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
+
+func TestTreeFollowsPagination(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.RawQuery, "cursor=next") {
+			_, _ = w.Write([]byte(`[{"type":"file","path":"Q4/model-00002-of-00002.gguf","size":20}]`))
+			return
+		}
+		w.Header().Set("Link", "<http://"+r.Host+r.URL.Path+"?recursive=true&cursor=next>; rel=\"next\"")
+		_, _ = w.Write([]byte(`[{"type":"file","path":"Q4/model-00001-of-00002.gguf","size":10}]`))
+	}))
+	defer srv.Close()
+	tree, err := New(srv.URL, "").Tree("org/model")
+	if err != nil || len(tree) != 2 {
+		t.Fatalf("tree=%v err=%v", tree, err)
+	}
+}
+
+func TestRequireCompleteShards(t *testing.T) {
+	if err := RequireCompleteShards([]string{"m-00001-of-00002.gguf"}); err == nil {
+		t.Fatal("expected missing shard error")
+	}
+	if err := RequireCompleteShards([]string{"m-00001-of-00002.gguf", "m-00002-of-00002.gguf"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRequireAccessGatedWithoutToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"org/gated","gated":"auto"}`))
+	}))
+	defer srv.Close()
+	t.Setenv("VASTLY_HF_URL", srv.URL)
+	if err := RequireAccess("org/gated", ""); err == nil {
+		t.Fatal("expected gated repo without token to fail")
+	}
+	if err := RequireAccess("org/gated", "hf_xxx"); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestParseRepo(t *testing.T) {
 	got, err := ParseRepo("https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct")

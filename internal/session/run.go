@@ -21,6 +21,7 @@ import (
 	"github.com/niljub/vastly/internal/catalog"
 	"github.com/niljub/vastly/internal/config"
 	"github.com/niljub/vastly/internal/envfile"
+	"github.com/niljub/vastly/internal/hf"
 	"github.com/niljub/vastly/internal/launch"
 	"github.com/niljub/vastly/internal/sshx"
 	"github.com/niljub/vastly/internal/vast"
@@ -259,6 +260,12 @@ func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
 	}
 	if warn := backend.WarnUnsupported(m.Backend, m.Architecture); warn != "" {
 		fmt.Fprintf(rt.err(), "warning: %s\n", warn)
+	}
+	if err := hf.RequireAccess(m.Repo, config.HFToken()); err != nil {
+		return err
+	}
+	if err := hf.RequireCompleteShards(m.Files); err != nil {
+		return err
 	}
 	if opt.MaxPrice <= 0 {
 		opt.MaxPrice = config.DefaultMaxPrice
