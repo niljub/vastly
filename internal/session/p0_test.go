@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -489,6 +491,172 @@ func TestDownWithoutSessionLeavesEnv(t *testing.T) {
 	}
 	if string(b) != original {
 		t.Fatalf("no-session down changed .env: %q", b)
+	}
+}
+
+func TestDownWrongIDLeavesLiveSession(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	if err := Save(&State{InstanceID: 447, Label: "vastly-live"}); err != nil {
+		t.Fatal(err)
+	}
+	proc := exec.Command("sleep", "30")
+	if err := proc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proc.Process.Kill() }()
+	if err := os.WriteFile(filepath.Join(dir, "up.pid"), []byte(strconv.Itoa(proc.Process.Pid)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	destroyed := false
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 447, Label: "vastly-live", ActualStatus: "running"}}})
+	})
+	mux.HandleFunc("/api/v0/instances/447/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			destroyed = true
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+	if err := rt.DownID(false, 999); err == nil {
+		t.Fatal("down 999 must fail")
+	}
+	if destroyed {
+		t.Fatal("wrong id destroyed the live rental")
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- proc.Wait() }()
+	select {
+	case <-exited:
+		t.Fatal("wrong id stopped the live up process")
+	case <-time.After(400 * time.Millisecond):
+	}
+	st, _ := Load()
+	if st == nil || st.InstanceID != 447 {
+		t.Fatal("wrong id cleared the live session")
+	}
+}
+
+func TestUpInterruptRemovesManagedEnvKeys(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	envPath := filepath.Join(dir, ".env")
+	original := "KEEP=1\nOPENAI_BASE_URL=http://127.0.0.1:9/v1\nOPENAI_API_KEY=vk-stale\nMODEL=old\n"
+	if err := os.WriteFile(envPath, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	destroyed := false
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		if destroyed {
+			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: "vastly-live", ActualStatus: "running"}}})
+	})
+	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			destroyed = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	if err := Save(&State{InstanceID: 55, Label: "vastly-live", APIKey: "vk-stale"}); err != nil {
+		t.Fatal(err)
+	}
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+	lease := &activeLease{id: 55, label: "vastly-live", apiKey: "vk-stale", envPath: envPath}
+	if err := rt.finishInterrupt(lease); err == nil {
+		t.Fatal("expected interrupt error")
+	}
+	b, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "KEEP=1\n" {
+		t.Fatalf("up shutdown left managed keys: %q", b)
+	}
+}
+
+func TestUpInterruptKeepsEnvWhenDestroyUnresolved(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	envPath := filepath.Join(dir, ".env")
+	original := "KEEP=1\nOPENAI_BASE_URL=http://127.0.0.1:9/v1\nOPENAI_API_KEY=vk-stale\nMODEL=old\n"
+	if err := os.WriteFile(envPath, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "instances": []vast.Instance{}})
+	})
+	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+	lease := &activeLease{id: 55, label: "vastly-live", apiKey: "vk-stale", envPath: envPath}
+	if err := rt.finishInterrupt(lease); err == nil {
+		t.Fatal("expected unresolved destroy")
+	}
+	b, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != original {
+		t.Fatalf("unresolved destroy changed .env: %q", b)
+	}
+}
+
+func TestDownReportsSessionStoppedByUp(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	if err := Save(&State{InstanceID: 447, Label: "vastly-live"}); err != nil {
+		t.Fatal(err)
+	}
+	proc := exec.Command("sleep", "30")
+	if err := proc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proc.Process.Kill() }()
+	if err := os.WriteFile(filepath.Join(dir, "up.pid"), []byte(strconv.Itoa(proc.Process.Pid)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	gone := false
+	go func() {
+		_ = proc.Wait()
+		mu.Lock()
+		gone = true
+		mu.Unlock()
+		_ = Clear()
+	}()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if gone {
+			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 447, Label: "vastly-live", ActualStatus: "running"}}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	var out bytes.Buffer
+	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: &out, Stderr: ioDiscard{}}
+	if err := rt.Down(false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "stopped session; instance 447 destroyed") {
+		t.Fatalf("expected stopped-session message, got %q", out.String())
 	}
 }
 

@@ -47,6 +47,7 @@ type activeLease struct {
 	interrupted atomic.Bool
 	cancel      context.CancelFunc
 	ctx         context.Context
+	envPath     string
 }
 
 type retryOfferError struct {
@@ -354,6 +355,7 @@ func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
 	lease.apiKey = apiKey
 	lease.id = 0
 	lease.mu.Unlock()
+	lease.envPath = opt.EnvPath
 	if err := Save(&State{Label: label, Model: servedName(m), Repo: m.Repo, Backend: m.Backend, APIKey: apiKey}); err != nil {
 		return err
 	}
@@ -777,6 +779,11 @@ func (rt *Runtime) destroyLease(lease *activeLease, reason string) error {
 		return err
 	}
 	_ = Clear()
+	if lease.envPath != "" {
+		if err := envfile.RemoveEndpoint(lease.envPath); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1038,6 +1045,21 @@ func (rt *Runtime) verifyGone(id int64) error {
 	return fmt.Errorf("instance %d still present after destroy; run vastly down or check the Vast console", id)
 }
 
+func (rt *Runtime) stopSession() error {
+	if !upProcessAlive() {
+		return nil
+	}
+	_ = SignalUp()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if !upProcessAlive() {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return nil
+}
+
 func (rt *Runtime) instanceGone(id int64) (bool, error) {
 	list, err := rt.Vast.ListInstances()
 	if err != nil {
@@ -1123,11 +1145,18 @@ func upProcessAlive() bool {
 	if pid <= 0 {
 		return false
 	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
+	if err := syscall.Kill(pid, 0); err != nil {
 		return false
 	}
-	return proc.Signal(syscall.Signal(0)) == nil
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return true
+	}
+	i := strings.LastIndex(string(stat), ")")
+	if i < 0 || i+2 >= len(stat) {
+		return true
+	}
+	return stat[i+2] != 'Z'
 }
 
 func (rt *Runtime) Down(all bool) error {
@@ -1135,13 +1164,13 @@ func (rt *Runtime) Down(all bool) error {
 }
 
 func (rt *Runtime) DownID(all bool, wantID int64) error {
-	_ = SignalUp()
 	list, err := rt.Vast.ListInstances()
 	if err != nil {
 		fmt.Fprintf(rt.err(), "could not verify instances: %v; run vastly down or check the Vast console\n", err)
 		return err
 	}
 	st, _ := Load()
+	stoppedSession := false
 	var ids []int64
 	if wantID != 0 {
 		if all {
@@ -1160,6 +1189,12 @@ func (rt *Runtime) DownID(all bool, wantID int64) error {
 		}
 		if !found {
 			return fmt.Errorf("instance %d not found", wantID)
+		}
+		if st != nil && st.InstanceID == wantID && upProcessAlive() {
+			stoppedSession = true
+			if err := rt.stopSession(); err != nil {
+				return err
+			}
 		}
 	} else if all {
 		for _, inst := range list {
@@ -1183,11 +1218,38 @@ func (rt *Runtime) DownID(all bool, wantID int64) error {
 		if len(ids) > 1 {
 			return fmt.Errorf("multiple vastly instances %v; use vastly down <id> or vastly down --all", ids)
 		}
+		if len(ids) == 1 && upProcessAlive() {
+			stoppedSession = true
+			if err := rt.stopSession(); err != nil {
+				return err
+			}
+		}
+	}
+	if all {
+		_ = SignalUp()
 	}
 	if len(ids) == 0 {
 		fmt.Fprintf(rt.out(), "nothing to destroy\n")
 		_ = Clear()
 		return nil
+	}
+	if stoppedSession && st != nil && st.InstanceID != 0 && len(ids) == 1 && ids[0] == st.InstanceID {
+		deadline := time.Now().Add(8 * time.Second)
+		for {
+			gone, err := rt.instanceGone(ids[0])
+			if err == nil && gone {
+				fmt.Fprintf(rt.out(), "stopped session; instance %d destroyed\n", ids[0])
+				_ = Clear()
+				if err := envfile.RemoveEndpoint(".env"); err != nil {
+					return err
+				}
+				return nil
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 	}
 	for _, id := range ids {
 		fmt.Fprintf(rt.out(), "destroying %d\n", id)

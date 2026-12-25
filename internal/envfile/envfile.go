@@ -35,7 +35,7 @@ func RemoveEndpoint(path string) error {
 		}
 		return err
 	}
-	lines, err := readLines(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
@@ -43,20 +43,30 @@ func RemoveEndpoint(path string) error {
 	for _, k := range endpointKeys {
 		drop[k] = true
 	}
-	out := lines[:0]
-	for _, line := range lines {
-		trim := strings.TrimSpace(line)
-		if trim == "" || strings.HasPrefix(trim, "#") || !strings.Contains(line, "=") {
-			out = append(out, line)
-			continue
+	var out []byte
+	start := 0
+	for start < len(raw) {
+		end := start
+		for end < len(raw) && raw[end] != '\n' {
+			end++
 		}
-		k, _, _ := strings.Cut(line, "=")
-		if drop[strings.TrimSpace(k)] {
-			continue
+		line := raw[start:end]
+		next := end
+		if next < len(raw) {
+			next++
 		}
-		out = append(out, line)
+		trim := strings.TrimSpace(string(line))
+		dropLine := false
+		if trim != "" && !strings.HasPrefix(trim, "#") && strings.Contains(string(line), "=") {
+			k, _, _ := strings.Cut(string(line), "=")
+			dropLine = drop[strings.TrimSpace(k)]
+		}
+		if !dropLine {
+			out = append(out, raw[start:next]...)
+		}
+		start = next
 	}
-	return writeAtomic(path, out)
+	return writeAtomicBytes(path, out)
 }
 
 func Read(path string) (Endpoint, error) {
@@ -177,8 +187,12 @@ func writeAtomic(path string, lines []string) error {
 		b.WriteString(line)
 		b.WriteByte('\n')
 	}
+	return writeAtomicBytes(path, []byte(b.String()))
+}
+
+func writeAtomicBytes(path string, raw []byte) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
 	}
 	if err := os.Chmod(tmp, 0o600); err != nil {
