@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/niljub/vastly/internal/sshx"
@@ -143,12 +142,7 @@ func AllocatedBytes(paths ...string) (int64, error) {
 			if info.IsDir() {
 				return nil
 			}
-			st, ok := info.Sys().(*syscall.Stat_t)
-			if !ok {
-				total += info.Size()
-				return nil
-			}
-			total += st.Blocks * 512
+			total += info.Size()
 			return nil
 		})
 		if err != nil && !os.IsNotExist(err) {
