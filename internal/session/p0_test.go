@@ -494,6 +494,29 @@ func TestDownWithoutSessionLeavesEnv(t *testing.T) {
 	}
 }
 
+func TestStopRequestFileInterruptsLease(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	if err := WritePID(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ClearPID() }()
+	rt := &Runtime{}
+	lease, stop := rt.beginLease()
+	defer stop()
+	if err := requestStop(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if lease.interrupted.Load() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("stop request file did not interrupt the lease")
+}
+
 func TestDownWrongIDLeavesLiveSession(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("VASTLY_CONFIG_DIR", dir)

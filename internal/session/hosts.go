@@ -139,6 +139,7 @@ func WritePID() error {
 	if _, err := config.EnsureDir(); err != nil {
 		return err
 	}
+	_ = clearStop()
 	path, err := pidPath()
 	if err != nil {
 		return err
@@ -147,6 +148,7 @@ func WritePID() error {
 }
 
 func ClearPID() error {
+	_ = clearStop()
 	path, err := pidPath()
 	if err != nil {
 		return err
@@ -174,10 +176,5 @@ func SignalUp() error {
 	if pid <= 0 || pid == os.Getpid() {
 		return nil
 	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return nil
-	}
-	_ = proc.Signal(os.Interrupt)
-	return nil
+	return interruptUp(pid)
 }

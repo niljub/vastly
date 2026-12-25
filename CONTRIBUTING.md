@@ -12,3 +12,14 @@ Connectors are thin launch wrappers. They must not edit client config files.
 4. Document the command in the README.
 
 `vastly up` keeps the SSH tunnel in the foreground. Run the connector in another terminal while `up` is still running.
+
+## Local verification
+
+```bash
+go vet ./...
+go test -race ./...
+GOOS=windows GOARCH=amd64 go build ./cmd/vastly
+GOOS=windows GOARCH=amd64 go vet ./...
+GOOS=windows GOARCH=arm64 go build ./cmd/vastly
+GOOS=windows GOARCH=arm64 go vet ./...
+```

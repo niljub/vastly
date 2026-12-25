@@ -14,7 +14,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/niljub/vastly/internal/backend"
@@ -237,7 +236,7 @@ func (rt *Runtime) Up(opt UpOptions) error {
 }
 
 func (rt *Runtime) beginLease() (*activeLease, func()) {
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := signal.NotifyContext(context.Background(), notifySignals()...)
 	lease := &activeLease{cancel: cancel, ctx: ctx}
 	done := make(chan struct{})
 	go func() {
@@ -248,6 +247,24 @@ func (rt *Runtime) beginLease() (*activeLease, func()) {
 			lease.interrupted.Store(true)
 			cancel()
 		case <-done:
+		}
+	}()
+	go func() {
+		t := time.NewTicker(200 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if stopRequested() {
+					lease.interrupted.Store(true)
+					cancel()
+					return
+				}
+			}
 		}
 	}()
 	return lease, func() {
@@ -1145,18 +1162,7 @@ func upProcessAlive() bool {
 	if pid <= 0 {
 		return false
 	}
-	if err := syscall.Kill(pid, 0); err != nil {
-		return false
-	}
-	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return true
-	}
-	i := strings.LastIndex(string(stat), ")")
-	if i < 0 || i+2 >= len(stat) {
-		return true
-	}
-	return stat[i+2] != 'Z'
+	return processAlive(pid)
 }
 
 func (rt *Runtime) Down(all bool) error {
