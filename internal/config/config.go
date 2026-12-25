@@ -82,7 +82,7 @@ func VastAPIKey() (string, error) {
 			return k, nil
 		}
 	}
-	return "", fmt.Errorf("Vast.ai API key not found: set VAST_API_KEY or write it to ~/.config/vastai/vast_api_key")
+	return "", fmt.Errorf("vast.ai API key not found: set VAST_API_KEY or write it to ~/.config/vastai/vast_api_key")
 }
 
 func HFToken() string {
