@@ -1,6 +1,7 @@
 package sshx
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
@@ -58,25 +59,103 @@ type Tunnel struct {
 }
 
 func Dial(host string, port int, user string, signer ssh.Signer, timeout time.Duration) (*ssh.Client, error) {
-	cfg := &ssh.ClientConfig{
-		User:            user,
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // ephemeral Vast hosts
-		Timeout:         timeout,
+	return DialContext(context.Background(), host, port, user, signer, timeout)
+}
+
+func DialContext(ctx context.Context, host string, port int, user string, signer ssh.Signer, timeout time.Duration) (*ssh.Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if !deadline.After(time.Now()) {
+		return nil, fmt.Errorf("ssh timeout")
 	}
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
-	return ssh.Dial("tcp", addr, cfg)
+	dialer := net.Dialer{Deadline: deadline}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-stop:
+		}
+	}()
+	var auth []ssh.AuthMethod
+	if signer != nil {
+		auth = []ssh.AuthMethod{ssh.PublicKeys(signer)}
+	}
+	cfg := &ssh.ClientConfig{
+		User:            user,
+		Auth:            auth,
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // ephemeral Vast hosts; pinning is out of scope
+		Timeout:         time.Until(deadline),
+	}
+	cc, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	if err != nil {
+		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return ssh.NewClient(cc, chans, reqs), nil
 }
 
 func WaitSSH(host string, port int, user string, signer ssh.Signer, deadline time.Time) (*ssh.Client, error) {
+	return WaitSSHContext(context.Background(), host, port, user, signer, deadline)
+}
+
+func WaitSSHContext(ctx context.Context, host string, port int, user string, signer ssh.Signer, deadline time.Time) (*ssh.Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var last error
 	for time.Now().Before(deadline) {
-		c, err := Dial(host, port, user, signer, 8*time.Second)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		remain := time.Until(deadline)
+		if remain > 8*time.Second {
+			remain = 8 * time.Second
+		}
+		c, err := DialContext(ctx, host, port, user, signer, remain)
 		if err == nil {
 			return c, nil
 		}
 		last = err
-		time.Sleep(3 * time.Second)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		wait := 3 * time.Second
+		if left := time.Until(deadline); left < wait {
+			wait = left
+		}
+		if wait <= 0 {
+			break
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
 	if last == nil {
 		last = fmt.Errorf("ssh timeout")

@@ -46,6 +46,7 @@ type activeLease struct {
 	apiKey      string
 	interrupted atomic.Bool
 	cancel      context.CancelFunc
+	ctx         context.Context
 }
 
 type retryOfferError struct {
@@ -228,7 +229,7 @@ func (rt *Runtime) Up(opt UpOptions) error {
 
 func (rt *Runtime) beginLease() (*activeLease, func()) {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	lease := &activeLease{cancel: cancel}
+	lease := &activeLease{cancel: cancel, ctx: ctx}
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -421,8 +422,11 @@ func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
 		return fmt.Errorf("instance has no ssh host/port")
 	}
 	fmt.Fprintf(rt.out(), "ssh:       %s:%d\n", inst.SSHHost, inst.SSHPort)
-	client, err := sshx.WaitSSH(inst.SSHHost, inst.SSHPort, "root", kp.Signer, deadline)
+	client, err := sshx.WaitSSHContext(lease.ctx, inst.SSHHost, inst.SSHPort, "root", kp.Signer, deadline)
 	if err != nil {
+		if lease.interrupted.Load() {
+			return rt.finishInterrupt(lease)
+		}
 		if derr := destroy("ssh failed"); derr != nil {
 			return derr
 		}
