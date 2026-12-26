@@ -355,3 +355,14 @@ func TestMinCUDADefaultsToImageRequirement(t *testing.T) {
 		}
 	}
 }
+
+func TestGooseEnvDropsProviderCredentials(t *testing.T) {
+	keep := []string{"PATH=/bin", "HOME=/home/test", "EDITOR=vi"}
+	parent := append([]string{}, keep...)
+	for _, name := range []string{"VAST_API_KEY", "vast_api_key", "VASTAI_API_KEY", "VASTLY_API_KEY", "CONTAINER_API_KEY", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL"} {
+		parent = append(parent, name+"=canary")
+	}
+	if got := strings.Join(gooseEnv(parent), "\n"); got != strings.Join(keep, "\n") {
+		t.Fatalf("child environment: %s", got)
+	}
+}
