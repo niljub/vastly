@@ -28,12 +28,14 @@ go mod download
 go mod verify
 goreleaser check
 for name in first second; do
+  (
+  if [[ $name == first ]]; then umask 022; else umask 077; fi
   git clone --quiet --no-hardlinks --no-checkout . "$scratch/$name"
   (
     cd "$scratch/$name"
     git checkout --quiet --detach "$commit"
     git remote set-url origin https://github.com/niljub/vastly.git
-    goreleaser release "${flags[@]}"
+    goreleaser release --parallelism 1 "${flags[@]}"
     cd dist
     sha256sum --check checksums.txt
     [[ $(wc -l < checksums.txt) == 6 ]]
@@ -44,6 +46,7 @@ for name in first second; do
       unzip -Z1 "$archive" | grep -Fx THIRD_PARTY_NOTICES
     done
     sort -o checksums.txt checksums.txt
+  )
   )
 done
 a="$scratch/first/dist"
