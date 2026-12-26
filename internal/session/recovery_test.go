@@ -47,3 +47,26 @@ func TestRecoveryAfterOwnerExit(t *testing.T) {
 		t.Fatal("missing verified recovery")
 	}
 }
+
+func TestRunningLeaseTransientChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first error
+		retry bool
+	}{
+		{"temporary provider", &vast.HTTPError{Status: 502}, true},
+		{"identity", vast.ErrInventory, false}, {"rate", fmt.Errorf("above quote"), false},
+	} {
+		calls := 0
+		err := checkRunningWithRetry(t.Context(), func() error {
+			calls++
+			if calls == 1 {
+				return tc.first
+			}
+			return nil
+		}, transientTerms)
+		if (err == nil) != tc.retry || calls != map[bool]int{true: 2, false: 1}[tc.retry] {
+			t.Errorf("%s calls=%d err=%v", tc.name, calls, err)
+		}
+	}
+}

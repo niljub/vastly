@@ -171,24 +171,28 @@ Baseline status — fixed on tested paths. Regression fixture — CLI replay nor
 
 ## First recovery batch
 
-TestRecoveryContract in internal/vast/recovery_contract_test.go failed on the baseline and passed after correcting ambiguous 409 handling, explicit 404/410 no_such_ask, six incomplete inventory envelopes and explicit null provisioning. The full race suite, vet and build passed. The packaged three-regression replay and ID conflict gate remain open.
+TestRecoveryContract in internal/vast/recovery_contract_test.go failed on the baseline and passed after correcting ambiguous 409 handling, explicit 404/410 no_such_ask, six incomplete inventory envelopes and explicit null provisioning. The full race suite, vet and build passed. The subsequent recovery checkpoint below records the packaged replay and conflicting-ID fix.
 
 ## Additional recovery and release cases
 
 - Passed at package level in TestRecoveryContract: explicit null provisioning, omitted or malformed status (companion inventory tests), definitive no_such_ask versus ambiguous 409, and partial inventories.
 - Passed through compiled CLI: conflict-200 and conflict-409 in cmd/vastly/lifecycle_test.go retain the returned ID across down and a second up. Assert zero DELETEs, one create, nonzero exit and retained recovery after restart.
-- Open: known ID disappears before Deleting is persisted. Require complete inventory and authoritative detail absence.
-- Open: recycled PID after lock release; initial inventory 502 followed by success; SIGHUP during startup.
-- Open: tolerate a transient heartbeat or API failure, immediately reject identity and price violations.
-- Open: reasoning completion exhausts 64 tokens before final text; retry within the startup budget and require nonempty final text.
+- Passed for previously ready contracts in TestRecoveryAfterOwnerExit; pre-readiness cases retain conservative recovery. Require complete inventory and authoritative detail absence.
+- Passed: recycled PID on Linux with a recorded start tick, initial inventory 502 followed by success, and SIGHUP during a silent SSH handshake. Legacy PID-only records retain their original guard.
+- Implemented: one bounded retry for a failed heartbeat on a live tunnel or a transient API check. TestRunningLeaseTransientChecks verifies provider retry and immediate refusal on identity and price errors.
+- Passed: TestReasoningWarmupNeedsFinalAnswer validates the larger retry budget and final text requirement.
 - Open: pin runtime image digests, clear QF1001, run native CI and verify six archive pairs across different umasks.
 
 ## Recovery and interruption checkpoint
 
 - TestRecoveryAfterOwnerExit covers a formerly ready, known contract, a recycled Linux PID with a different start tick, a transient initial inventory 502, a detail 404 and repeated complete inventories. Legacy PID-only records retain their conservative guard. Label-only records still block replacement.
 - The CLI suite exercises accepted-409 and partial-pages as well as both conflicting-ID envelopes, a silent handshake and a stalled session open. VASTLY_TEST_PACKAGED_CLI selects the archive binary for the same fixtures.
-- Unix handles SIGHUP through the existing cancellation owner. Direct SIGHUP process testing remains open.
+- Unix handles SIGHUP through the existing cancellation owner. The hangup fixture verifies the real signal terminates the CLI and confirms deletion.
 
 ## Readiness and packaged evidence
 
 At the recovery checkpoint all six lifecycle cases passed against the Linux amd64 binary extracted from a GoReleaser snapshot. This included accepted-409, partial-pages, conflict-200, conflict-409 and both positive SSH interruption controls. TestReasoningWarmupNeedsFinalAnswer failed with a 64-token-only probe. The probe now makes one bounded retry for a reasoning-only response and still requires final assistant text. Full race, vet and build checks passed. The redirect predicate flagged by QF1001 was simplified; hosted CI remains the lint gate.
+
+## Distribution evidence
+
+The two-build comparison failed under umasks 022 and 077 before archive modes were normalized. All six archive pairs matched afterward. The isolated tagged-module install and version comparison also passed. Public tagged installation, native CI, verified runtime image digests and final hosted checks remain open.

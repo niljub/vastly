@@ -40,13 +40,16 @@ func TestCLISilentHandshakeCleanup(t *testing.T) {
 	if packaged := os.Getenv("VASTLY_TEST_PACKAGED_CLI"); packaged != "" {
 		binary = packaged
 	}
-	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages"} {
+	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages", "hangup"} {
 		t.Run(stage, func(t *testing.T) { interruptSSH(t, binary, stage) })
 	}
 }
 
 func interruptSSH(t *testing.T, binary, stage string) {
 	t.Helper()
+	if stage == "hangup" && hangup() == nil {
+		t.Skip("Unix signal")
+	}
 	dir := t.TempDir()
 	_, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -272,8 +275,14 @@ func interruptSSH(t *testing.T, binary, stage string) {
 		if out, err := command("down").CombinedOutput(); err != nil {
 			t.Fatalf("down: %v\n%s", err, out)
 		}
-	} else if err := up.Process.Signal(os.Interrupt); err != nil {
-		t.Fatal(err)
+	} else {
+		var sig os.Signal = os.Interrupt
+		if stage == "hangup" {
+			sig = hangup()
+		}
+		if err := up.Process.Signal(sig); err != nil {
+			t.Fatal(err)
+		}
 	}
 	err = <-done
 	if err == nil || ctx.Err() != nil || time.Since(started) > 6*time.Second || strings.Contains(output.String(), "endpoint ready") {
