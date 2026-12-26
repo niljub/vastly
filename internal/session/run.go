@@ -230,9 +230,6 @@ func (rt *Runtime) Up(opt UpOptions) error {
 		return err
 	}
 	defer unlock()
-	if upProcessAlive() {
-		return fmt.Errorf("a previous up process may still be active; check vastly status before retrying")
-	}
 	previous, err := rt.recorded()
 	if err != nil {
 		return err
@@ -426,7 +423,7 @@ func (rt *Runtime) upOnce(ctx context.Context, opt UpOptions, lease *activeLease
 		}
 		return err
 	}
-	st.InstanceID = id
+	st.InstanceID, st.unseen = id, true
 	if err := Save(st); err != nil {
 		return err
 	}
@@ -689,6 +686,7 @@ func (rt *Runtime) checkTerms(st *State) (*vast.Instance, error) {
 	if i.Label != st.Label {
 		return nil, fmt.Errorf("%w: label mismatch for %d", vast.ErrInventory, st.InstanceID)
 	}
+	st.unseen = false
 	if !validRate(i.DPHTotal) || i.DPHTotal > st.Quote {
 		return nil, fmt.Errorf("instance %d returned missing or above-quote rate $%g/hr (agreed $%g/hr)", i.ID, i.DPHTotal, st.Quote)
 	}
@@ -886,6 +884,7 @@ func (rt *Runtime) Status() error {
 
 	n := 0
 	now := time.Now()
+	active := upProcessAlive() && sessionLocked()
 	for _, inst := range list {
 		if !vast.IsVastlyLabel(inst.Label) {
 			continue
@@ -905,7 +904,7 @@ func (rt *Runtime) Status() error {
 			if st.Quote > 0 {
 				fmt.Fprintf(rt.out(), "  initial quote $%g/hr\n", st.Quote)
 			}
-			if st.Ready && !st.Deleting && upProcessAlive() {
+			if st.Ready && !st.Deleting && active {
 				fmt.Fprintf(rt.out(), "  endpoint %s  model %s\n", st.BaseURL, st.Model)
 			}
 		}
@@ -917,10 +916,19 @@ func (rt *Runtime) Status() error {
 		fmt.Fprintf(rt.out(), "no vastly instances\n")
 		return nil
 	}
-	if !upProcessAlive() {
+	if !active {
 		fmt.Fprintf(rt.out(), "warning: no running local up process; a vastly instance may be orphaned. Run vastly down.\n")
 	}
 	return nil
+}
+
+// A PID can be recycled after a crash. Only the lock proves a live owner.
+func sessionLocked() bool {
+	unlock, err := acquire("session")
+	if err == nil {
+		unlock()
+	}
+	return errors.Is(err, errBusy)
 }
 
 func upProcessAlive() bool {

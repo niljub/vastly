@@ -31,6 +31,8 @@ type State struct {
 	DPHTotal   float64 `json:"dph_total"`
 	SSHHost    string  `json:"ssh_host,omitempty"`
 	SSHPort    int     `json:"ssh_port,omitempty"`
+
+	unseen bool // created by this process and not yet returned by Vast
 }
 
 func Load() (*State, error) {

@@ -124,7 +124,10 @@ func verifyAbsent(ctx context.Context, c *vast.Client, t target) error {
 
 // Cleanup has its own bounded budget, including inventory, DELETE and
 // verification, even when startup was cancelled. Persist before every DELETE.
-func (rt *Runtime) remove(t target, retry bool, secret string, persist func(target) error) error {
+// An instance can vanish through the watchdog, the console or its host. With a
+// known ID, a detail 404 and verifyAbsent prove that. Without one, or before
+// the API has ever shown it, absence proves nothing.
+func (rt *Runtime) remove(t target, unseen bool, secret string, persist func(target) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), verifyGoneWait)
 	defer cancel()
 	c := rt.Vast.WithContext(ctx, secret)
@@ -137,11 +140,11 @@ func (rt *Runtime) remove(t target, retry bool, secret string, persist func(targ
 		return err
 	}
 	if row == nil {
-		if !retry || t.ID == 0 {
+		if unseen || t.ID == 0 {
 			return fmt.Errorf("recorded lease %q (id %d) is not visible", t.Label, t.ID)
 		}
 		if _, err := c.GetInstance(t.ID); !vast.IsGone(err) {
-			return fmt.Errorf("cannot confirm previous deletion of %d", t.ID)
+			return fmt.Errorf("cannot confirm that %d is gone", t.ID)
 		}
 	} else {
 		t.ID = row.ID
@@ -158,7 +161,7 @@ func (rt *Runtime) remove(t target, retry bool, secret string, persist func(targ
 }
 
 func (rt *Runtime) destroyRecorded(st *State) error {
-	err := rt.remove(target{ID: st.InstanceID, Label: st.Label}, st.Deleting, st.APIKey, func(t target) error {
+	err := rt.remove(target{ID: st.InstanceID, Label: st.Label}, st.unseen, st.APIKey, func(t target) error {
 		st.InstanceID = t.ID
 		st.Deleting = true
 		st.Ready = false
@@ -202,9 +205,6 @@ func (rt *Runtime) DownID(all bool, wantID int64) error {
 		return err
 	}
 	defer unlock()
-	if upProcessAlive() {
-		return errors.New("a previous up process may still be active; stop it first")
-	}
 	st, err := rt.recorded()
 	if err != nil {
 		return err
@@ -296,10 +296,15 @@ func (rt *Runtime) downTargets(all bool, wantID int64, st *State) error {
 		if err != nil {
 			return err
 		}
-		if row == nil {
-			return errors.New("recorded lease invisible; reconcile it with vastly down first")
+		switch {
+		case row != nil:
+			recordedID = row.ID
+		case st.InstanceID != 0:
+			recordedID = st.InstanceID
+			targets[recordedID] = st.Label
+		default:
+			return errors.New("recorded lease has no ID and is not visible; check the Vast console and retry vastly down")
 		}
-		recordedID = row.ID
 	}
 	ids := make([]int64, 0, len(targets))
 	for id := range targets {
@@ -336,8 +341,7 @@ func (rt *Runtime) downTargets(all bool, wantID int64, st *State) error {
 		if st != nil && st.Label == label {
 			return fmt.Errorf("label %s belongs to the recorded lease; use vastly down", label)
 		}
-		_, retry := j.Pending[id]
-		err := rt.remove(target{ID: id, Label: label}, retry, "", func(t target) error { j.Pending[t.ID] = t.Label; return j.save() })
+		err := rt.remove(target{ID: id, Label: label}, false, "", func(t target) error { j.Pending[t.ID] = t.Label; return j.save() })
 		if err != nil {
 			failures = append(failures, fmt.Errorf("cleanup unverified; check the Vast console and retry vastly down %d: %w", id, err))
 			continue

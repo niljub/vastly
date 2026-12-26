@@ -247,11 +247,16 @@ func decodeInstances(raw []byte, detail bool) ([]Instance, error) {
 		return nil, fmt.Errorf("%w: missing or ambiguous list", ErrInventory)
 	}
 	seen := make(map[int64]bool, len(list))
-	for _, inst := range list {
-		if inst.ID <= 0 || seen[inst.ID] || strings.TrimSpace(inst.ActualStatus) == "" {
-			return nil, fmt.Errorf("%w: missing status, invalid or duplicate id %d", ErrInventory, inst.ID)
+	for i, inst := range list {
+		if inst.ID <= 0 || seen[inst.ID] {
+			return nil, fmt.Errorf("%w: invalid or duplicate id %d", ErrInventory, inst.ID)
 		}
 		seen[inst.ID] = true
+		// Vast reports null until provisioning completes. The contract is
+		// already billable, so its row must remain visible to cleanup.
+		if strings.TrimSpace(inst.ActualStatus) == "" {
+			list[i].ActualStatus = "provisioning"
+		}
 	}
 	return list, nil
 }
@@ -324,6 +329,7 @@ func IsGone(err error) bool {
 type HTTPError struct {
 	Status int
 	Msg    string
+	Code   string // Vast error code, set only for a well-formed create refusal
 }
 
 func (e *HTTPError) Error() string {
@@ -354,10 +360,22 @@ func IsAuthError(err error) bool {
 }
 
 // A rate limit refuses this request but must never trigger an immediate retry.
-// Contradictory success evidence is classified as ambiguous by do.
+// Contradictory success evidence is classified as ambiguous by do. Other
+// refusals need a documented status and Vast error code, not just any 4xx.
 func IsCreateRefused(err error) bool {
+	if IsAuthError(err) || IsCreateRetryable(err) {
+		return true
+	}
 	var httpErr *HTTPError
-	return IsAuthError(err) || IsCreateRetryable(err) || (errors.As(err, &httpErr) && httpErr.Status == http.StatusTooManyRequests)
+	if errors.As(err, &httpErr) {
+		switch httpErr.Status {
+		case http.StatusTooManyRequests:
+			return true
+		case http.StatusBadRequest, http.StatusNotFound, http.StatusGone:
+			return httpErr.Code != ""
+		}
+	}
+	return false
 }
 
 // IsCreateRetryable reports a definitive offer-specific refusal. Ambiguous
@@ -371,6 +389,9 @@ func IsCreateRetryable(err error) bool {
 		switch httpErr.Status {
 		case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusGone:
 			msg := strings.ToLower(httpErr.Msg)
+			if httpErr.Code == "no_such_ask" || (httpErr.Code != "" && strings.Contains(msg, "no_such_ask")) {
+				return true
+			}
 			return strings.Contains(msg, "offer") && (strings.Contains(msg, "unavailable") || strings.Contains(msg, "no longer available") || strings.Contains(msg, "already rented") || strings.Contains(msg, "not found"))
 		}
 	}
@@ -531,14 +552,17 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 		return nil, fmt.Errorf("oversized provider response")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := c.redact(vastResponseMsg(raw))
+		httpErr := &HTTPError{Status: resp.StatusCode, Msg: c.redact(vastResponseMsg(raw))}
 		if strings.HasPrefix(path, "/api/v0/asks/") {
 			var reply CreateResponse
-			if json.Unmarshal(raw, &reply) == nil && (reply.NewContract != 0 || reply.Success) {
-				return nil, &AmbiguousCreateError{Msg: "inconsistent create response"}
+			if json.Unmarshal(raw, &reply) == nil {
+				if reply.NewContract != 0 || reply.Success {
+					return nil, &AmbiguousCreateError{Msg: "inconsistent create response"}
+				}
+				httpErr.Code = reply.Error
 			}
 		}
-		return nil, &HTTPError{Status: resp.StatusCode, Msg: msg}
+		return nil, httpErr
 	}
 	return raw, nil
 }
