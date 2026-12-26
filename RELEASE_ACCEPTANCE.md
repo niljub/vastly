@@ -182,3 +182,9 @@ TestRecoveryContract in internal/vast/recovery_contract_test.go failed on the ba
 - Open: tolerate a transient heartbeat or API failure, immediately reject identity and price violations.
 - Open: reasoning completion exhausts 64 tokens before final text; retry within the startup budget and require nonempty final text.
 - Open: pin runtime image digests, clear QF1001, run native CI and verify six archive pairs across different umasks.
+
+## Recovery and interruption checkpoint
+
+- TestRecoveryAfterOwnerExit covers a formerly ready, known contract, a recycled Linux PID with a different start tick, a transient initial inventory 502, a detail 404 and repeated complete inventories. Legacy PID-only records retain their conservative guard. Label-only records still block replacement.
+- The CLI suite exercises accepted-409 and partial-pages as well as both conflicting-ID envelopes, a silent handshake and a stalled session open. VASTLY_TEST_PACKAGED_CLI selects the archive binary for the same fixtures.
+- Unix handles SIGHUP through the existing cancellation owner. Direct SIGHUP process testing remains open.

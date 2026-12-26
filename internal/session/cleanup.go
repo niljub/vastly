@@ -122,13 +122,26 @@ func verifyAbsent(ctx context.Context, c *vast.Client, t target) error {
 	}
 }
 
+func initialInventory(ctx context.Context, c *vast.Client) ([]vast.Instance, error) {
+	for attempt := 0; ; attempt++ {
+		list, err := c.ListInstances()
+		var apiErr *vast.HTTPError
+		if attempt == 2 || !errors.As(err, &apiErr) || apiErr.Status < 500 {
+			return list, err
+		}
+		if err := wait(ctx, time.Duration(attempt+1)*100*time.Millisecond); err != nil {
+			return nil, err
+		}
+	}
+}
+
 // Cleanup has its own bounded budget, including inventory, DELETE and
 // verification, even when startup was cancelled. Persist before every DELETE.
 func (rt *Runtime) remove(t target, retry bool, secret string, persist func(target) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), verifyGoneWait)
 	defer cancel()
 	c := rt.Vast.WithContext(ctx, secret)
-	list, err := c.ListInstances()
+	list, err := initialInventory(ctx, c)
 	if err != nil {
 		return err
 	}
@@ -158,7 +171,7 @@ func (rt *Runtime) remove(t target, retry bool, secret string, persist func(targ
 }
 
 func (rt *Runtime) destroyRecorded(st *State) error {
-	err := rt.remove(target{ID: st.InstanceID, Label: st.Label}, st.Deleting, st.APIKey, func(t target) error {
+	err := rt.remove(target{ID: st.InstanceID, Label: st.Label}, st.Deleting || st.Ready, st.APIKey, func(t target) error {
 		st.InstanceID = t.ID
 		st.Deleting = true
 		st.Ready = false

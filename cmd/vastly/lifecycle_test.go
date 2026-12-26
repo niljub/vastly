@@ -37,7 +37,10 @@ func TestCLISilentHandshakeCleanup(t *testing.T) {
 		t.Fatalf("build CLI: %v\n%s", err, out)
 	}
 
-	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409"} {
+	if packaged := os.Getenv("VASTLY_TEST_PACKAGED_CLI"); packaged != "" {
+		binary = packaged
+	}
+	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages"} {
 		t.Run(stage, func(t *testing.T) { interruptSSH(t, binary, stage) })
 	}
 }
@@ -134,6 +137,14 @@ func interruptSSH(t *testing.T, binary, stage string) {
 				t.Error("invalid public model launch")
 			}
 			active = &vast.Instance{ID: 55, Label: req.Label, ActualStatus: "running", DPHTotal: 0.42, SSHHost: "127.0.0.1", SSHPort: ln.Addr().(*net.TCPAddr).Port}
+			if stage == "accepted-409" {
+				w.WriteHeader(409)
+				_, _ = io.WriteString(w, `{"msg":"offer unavailable"}`)
+				return
+			}
+			if stage == "partial-pages" {
+				active.ActualStatus = "exited"
+			}
 			if strings.HasPrefix(stage, "conflict-") {
 				if stage == "conflict-409" {
 					w.WriteHeader(409)
@@ -143,6 +154,10 @@ func interruptSSH(t *testing.T, binary, stage string) {
 			}
 			_, _ = io.WriteString(w, `{"success":true,"new_contract":55}`)
 		case "/api/v0/instances/":
+			if stage == "partial-pages" && deletes > 0 {
+				_, _ = io.WriteString(w, `{"instances":[],"has_more":true}`)
+				return
+			}
 			rows := []vast.Instance{}
 			if active != nil {
 				rows = append(rows, *active)
@@ -153,7 +168,9 @@ func interruptSSH(t *testing.T, binary, stage string) {
 		case "/api/v0/instances/55/":
 			if r.Method == http.MethodDelete {
 				deletes++
-				active = nil
+				if stage != "partial-pages" {
+					active = nil
+				}
 				_, _ = io.WriteString(w, `{"success":true}`)
 			} else if active == nil {
 				http.NotFound(w, r)
@@ -198,6 +215,29 @@ func interruptSSH(t *testing.T, binary, stage string) {
 		}
 		if err != nil || json.Unmarshal(b, &saved) != nil || active == nil || saved.ID != 77 || saved.Label != active.Label || creates != 1 || deletes != 0 {
 			t.Fatalf("conflict lost: saved=%d creates=%d deletes=%d", saved.ID, creates, deletes)
+		}
+		return
+	}
+	if stage == "partial-pages" || stage == "accepted-409" {
+		if err := up.Run(); err == nil || ctx.Err() != nil {
+			t.Fatal("expected failed startup")
+		}
+		if stage == "partial-pages" {
+			if err := command("up", "qwen2.5-coder-7b", "--yes").Run(); err == nil {
+				t.Fatal("replacement accepted")
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		_, journalErr := os.Stat(filepath.Join(cfg, "state.json"))
+		if creates != 1 || deletes != 1 {
+			t.Fatalf("creates=%d deletes=%d", creates, deletes)
+		}
+		if stage == "partial-pages" && (journalErr != nil || active == nil) {
+			t.Fatal("lost pending rental")
+		}
+		if stage == "accepted-409" && (!os.IsNotExist(journalErr) || active != nil || verified < 2) {
+			t.Fatal("unverified ambiguous create cleanup")
 		}
 		return
 	}

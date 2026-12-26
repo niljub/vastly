@@ -37,3 +37,5 @@ func lockFile(f *os.File) error {
 
 // The temporary file is flushed before the rename. Windows does not support fsync on directories.
 func syncDir(string) error { return nil }
+
+func processIdentity(int) string { return "" }

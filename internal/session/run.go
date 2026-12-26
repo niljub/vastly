@@ -939,7 +939,16 @@ func upProcessAlive() bool {
 	if err != nil {
 		return false
 	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	fields := strings.Fields(string(b))
+	if len(fields) == 0 {
+		return false
+	}
+	pid, _ := strconv.Atoi(fields[0])
+	if len(fields) == 2 {
+		if current := processIdentity(pid); current != "" && current != fields[1] {
+			return false
+		}
+	}
 	if pid <= 0 {
 		return false
 	}
