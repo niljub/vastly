@@ -3,6 +3,7 @@ package session
 import (
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func stopPath() (string, error) {
@@ -13,7 +14,7 @@ func stopPath() (string, error) {
 	return filepath.Join(filepath.Dir(path), "up.stop"), nil
 }
 
-func requestStop() error {
+func requestStop(owner string) error {
 	path, err := stopPath()
 	if err != nil {
 		return err
@@ -21,16 +22,16 @@ func requestStop() error {
 	if _, err := os.Stat(filepath.Dir(path)); err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte("stop\n"), 0o600)
+	return atomicWrite(path, []byte(owner+"\n"))
 }
 
-func stopRequested() bool {
+func stopRequested(owner string) bool {
 	path, err := stopPath()
 	if err != nil {
 		return false
 	}
-	_, err = os.Stat(path)
-	return err == nil
+	b, err := os.ReadFile(path)
+	return err == nil && owner != "" && strings.TrimSpace(string(b)) == owner
 }
 
 func clearStop() error {

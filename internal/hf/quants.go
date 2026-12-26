@@ -2,6 +2,7 @@ package hf
 
 import (
 	"fmt"
+	"math"
 	"path"
 	"regexp"
 	"sort"
@@ -9,41 +10,44 @@ import (
 	"strings"
 )
 
-var shardRE = regexp.MustCompile(`(?i)-(\d+)-of-(\d+)\.gguf$`)
+var shardRE = regexp.MustCompile(`(?i)-(\d+)-of-(\d+)\.(gguf|safetensors)$`)
 
+// RequireCompleteShards validates each family within its own directory.
 func RequireCompleteShards(paths []string) error {
-	type fam struct {
+	type family struct {
 		total int
 		seen  map[int]bool
 	}
-	fams := map[string]*fam{}
+	families := map[string]*family{}
+	seen := map[string]bool{}
 	for _, p := range paths {
-		base := path.Base(p)
-		m := shardRE.FindStringSubmatch(base)
-		if m == nil {
+		if seen[p] {
+			return fmt.Errorf("duplicate artifact %s", p)
+		}
+		seen[p] = true
+		match := shardRE.FindStringSubmatch(p)
+		if match == nil {
 			continue
 		}
-		idx, _ := strconv.Atoi(m[1])
-		total, _ := strconv.Atoi(m[2])
-		if total <= 1 {
-			continue
+		idx, e1 := strconv.Atoi(match[1])
+		total, e2 := strconv.Atoi(match[2])
+		if e1 != nil || e2 != nil || idx < 1 || total < 1 || idx > total {
+			return fmt.Errorf("invalid shard number in %s", p)
 		}
-		key := shardRE.ReplaceAllString(base, "")
-		f := fams[key]
+		key := strings.TrimSuffix(p, match[0]) + "." + match[3]
+		f := families[key]
 		if f == nil {
-			f = &fam{total: total, seen: map[int]bool{}}
-			fams[key] = f
+			f = &family{total: total, seen: map[int]bool{}}
+			families[key] = f
 		}
-		if f.total != total {
-			return fmt.Errorf("inconsistent GGUF shard count for %s", base)
+		if f.total != total || f.seen[idx] {
+			return fmt.Errorf("ambiguous shard family %s", key)
 		}
 		f.seen[idx] = true
 	}
-	for key, f := range fams {
-		for i := 1; i <= f.total; i++ {
-			if !f.seen[i] {
-				return fmt.Errorf("incomplete GGUF shard set %s: missing %05d of %05d", key, i, f.total)
-			}
+	for key, f := range families {
+		if len(f.seen) != f.total {
+			return fmt.Errorf("incomplete shard family %s: found %d of %d", key, len(f.seen), f.total)
 		}
 	}
 	return nil
@@ -85,7 +89,7 @@ func ListQuantTiers(tree []TreeEntry) []QuantTier {
 	for name, files := range byFolder {
 		tiers = append(tiers, makeTier(name, files))
 	}
-	if len(tiers) == 0 {
+	if len(root) > 0 {
 		// Flat repo: group by quant token in the filename.
 		groups := map[string][]TreeEntry{}
 		for _, e := range root {
@@ -107,6 +111,10 @@ func makeTier(name string, files []TreeEntry) QuantTier {
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	var n int64
 	for _, f := range files {
+		if f.Bytes() <= 0 || f.Bytes() > math.MaxInt64-n {
+			n = 0
+			break
+		}
 		n += f.Bytes()
 	}
 	return QuantTier{Name: name, Files: files, Bytes: n}
@@ -123,12 +131,16 @@ func DefaultTier(tiers []QuantTier) (QuantTier, bool) {
 
 func FindTier(tiers []QuantTier, name string) (QuantTier, bool) {
 	want := strings.ToLower(strings.TrimSpace(name))
+	var result QuantTier
 	for _, t := range tiers {
 		if strings.ToLower(t.Name) == want {
-			return t, true
+			if result.Name != "" {
+				return QuantTier{}, false
+			}
+			result = t
 		}
 	}
-	return QuantTier{}, false
+	return result, result.Name != ""
 }
 
 func FirstShard(files []TreeEntry) string {
@@ -154,7 +166,7 @@ func quantFromFilename(name string) string {
 		"BF16", "F16", "F32",
 	}
 	for _, n := range needles {
-		if strings.Contains(upper, n) {
+		if i := strings.Index(upper, n); i >= 0 && (i == 0 || strings.ContainsRune("-_. ", rune(upper[i-1]))) && (i+len(n) == len(upper) || strings.ContainsRune("-. ", rune(upper[i+len(n)]))) {
 			return n
 		}
 	}

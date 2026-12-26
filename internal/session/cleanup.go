@@ -1,0 +1,352 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/niljub/vastly/internal/envfile"
+	"github.com/niljub/vastly/internal/vast"
+)
+
+var verifyGoneWait = 15 * time.Second
+
+func (st *State) endpoint() envfile.Endpoint {
+	return envfile.Endpoint{BaseURL: st.BaseURL, APIKey: st.APIKey, Model: st.Model}
+}
+
+// The foreground session owns the endpoint. A stale .env or a saved lease
+// surviving a crash is not a running local tunnel.
+func CurrentEndpoint() (envfile.Endpoint, error) {
+	var empty envfile.Endpoint
+	unlock, err := acquire("session")
+	if err == nil {
+		unlock()
+		return empty, errors.New("no active session; run vastly up first")
+	}
+	if !errors.Is(err, errBusy) {
+		return empty, err
+	}
+	st, err := Load()
+	if err != nil {
+		return empty, err
+	}
+	if st == nil || !st.Ready || st.Owner == "" || st.Deleting || st.InstanceID <= 0 || st.EnvPath == "" || st.Model == "" || st.APIKey == "" || !upProcessAlive() || stopRequested(st.Owner) || st.LocalPort <= 0 || st.LocalPort > 65535 || st.BaseURL != fmt.Sprintf("http://127.0.0.1:%d/v1", st.LocalPort) {
+		return empty, errors.New("local endpoint is not ready; check vastly status")
+	}
+	return st.endpoint(), nil
+}
+
+// Resolve an uncertain create only by its unique, unpredictable label.
+// If we know both identifiers, neither alone authorizes a side effect.
+func (t target) match(list []vast.Instance) (*vast.Instance, error) {
+	var found *vast.Instance
+	for i := range list {
+		row := &list[i]
+		if row.ID == t.ID && row.Label != t.Label {
+			return nil, fmt.Errorf("instance %d no longer matches label %q", t.ID, t.Label)
+		}
+		if row.Label != t.Label {
+			continue
+		}
+		if found != nil {
+			return nil, fmt.Errorf("label %q is ambiguous: instances %d and %d", t.Label, found.ID, row.ID)
+		}
+		found = row
+	}
+	if found != nil && t.ID != 0 && found.ID != t.ID {
+		return nil, fmt.Errorf("expected %d but label %q belongs to %d", t.ID, t.Label, found.ID)
+	}
+	return found, nil
+}
+
+func (rt *Runtime) verifyGone(id int64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), verifyGoneWait)
+	defer cancel()
+	return verifyAbsent(ctx, rt.Vast.WithContext(ctx), target{ID: id})
+}
+
+// A successful DELETE only acknowledges a request. A destroyed status or
+// two consecutive well-formed inventories must corroborate it.
+func verifyAbsent(ctx context.Context, c *vast.Client, t target) error {
+	absent := 0
+	for transient := 0; ; {
+		list, err := c.ListInstances()
+		if err != nil {
+			var apiErr *vast.HTTPError
+			if transient >= 2 || !errors.As(err, &apiErr) || apiErr.Status < 500 {
+				return err
+			}
+			transient++
+			absent = 0
+			if err := wait(ctx, time.Duration(transient)*100*time.Millisecond); err != nil {
+				return err
+			}
+			continue
+		}
+		missing, destroyed := true, false
+		for _, row := range list {
+			if t.Label != "" && row.Label == t.Label && row.ID != t.ID {
+				return fmt.Errorf("label %q now also matches %d", t.Label, row.ID)
+			}
+			if row.ID != t.ID {
+				continue
+			}
+			if t.Label != "" && row.Label != t.Label {
+				return fmt.Errorf("label changed for %d", t.ID)
+			}
+			destroyed = strings.EqualFold(row.ActualStatus, "destroyed")
+			missing = false
+		}
+		if destroyed {
+			return nil
+		}
+		if missing {
+			absent++
+			if absent == 2 {
+				return nil
+			}
+		} else {
+			absent = 0
+		}
+		delay := time.Second
+		if missing {
+			delay = 100 * time.Millisecond
+		}
+		if err := wait(ctx, delay); err != nil {
+			return fmt.Errorf("could not verify deletion of %d: %w", t.ID, err)
+		}
+	}
+}
+
+// Cleanup has its own bounded budget, including inventory, DELETE and
+// verification, even when startup was cancelled. Persist before every DELETE.
+func (rt *Runtime) remove(t target, retry bool, secret string, persist func(target) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), verifyGoneWait)
+	defer cancel()
+	c := rt.Vast.WithContext(ctx, secret)
+	list, err := c.ListInstances()
+	if err != nil {
+		return err
+	}
+	row, err := t.match(list)
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		if !retry || t.ID == 0 {
+			return fmt.Errorf("recorded lease %q (id %d) is not visible", t.Label, t.ID)
+		}
+		if _, err := c.GetInstance(t.ID); !vast.IsGone(err) {
+			return fmt.Errorf("cannot confirm previous deletion of %d", t.ID)
+		}
+	} else {
+		t.ID = row.ID
+		if err := persist(t); err != nil {
+			return err
+		}
+		if !strings.EqualFold(row.ActualStatus, "destroyed") {
+			if err := c.DestroyInstance(t.ID); err != nil && !vast.IsGone(err) {
+				return err
+			}
+		}
+	}
+	return verifyAbsent(ctx, c, t)
+}
+
+func (rt *Runtime) destroyRecorded(st *State) error {
+	err := rt.remove(target{ID: st.InstanceID, Label: st.Label}, st.Deleting, st.APIKey, func(t target) error {
+		st.InstanceID = t.ID
+		st.Deleting = true
+		st.Ready = false
+		return Save(st)
+	})
+	if err != nil {
+		fmt.Fprintf(rt.err(), "cleanup unverified for %s (id %d); charges may continue. Retry vastly down and check the Vast console.\n", st.Label, st.InstanceID)
+		return err
+	}
+	if st.EnvPath != "" {
+		if err := envfile.RemoveOwned(st.EnvPath, st.endpoint()); err != nil {
+			return fmt.Errorf("instance destroyed; removing owned endpoint: %w", err)
+		}
+	}
+	if err := Clear(); err != nil {
+		return err
+	}
+	fmt.Fprintf(rt.out(), "destroyed %d\n", st.InstanceID)
+	return nil
+}
+
+func (rt *Runtime) Down(all bool) error { return rt.DownID(all, 0) }
+
+func (rt *Runtime) DownID(all bool, wantID int64) error {
+	if wantID < 0 || (all && wantID != 0) {
+		return errors.New("choose an instance ID or --all")
+	}
+	done, err := acquire("down")
+	if err != nil {
+		return err
+	}
+	defer done()
+	unlock, err := acquire("session")
+	if errors.Is(err, errBusy) {
+		if all {
+			return errors.New("stop the active session with vastly down before --all")
+		}
+		return rt.stopOwner(wantID)
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if upProcessAlive() {
+		return errors.New("a previous up process may still be active; stop it first")
+	}
+	st, err := rt.recorded()
+	if err != nil {
+		return err
+	}
+	if !all && st != nil && (wantID == 0 || wantID == st.InstanceID) {
+		return rt.destroyRecorded(st)
+	}
+	return rt.downTargets(all, wantID, st)
+}
+
+// Only ask the matching foreground owner to stop. A PID can be recycled,
+// and a concurrent down must never race the owner's cleanup.
+func (rt *Runtime) stopOwner(wantID int64) error {
+	st, err := rt.recorded()
+	if err != nil {
+		return err
+	}
+	if st == nil || st.Owner == "" || (wantID != 0 && wantID != st.InstanceID) {
+		return errors.New("no matching foreground lease; check vastly status")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), verifyGoneWait+5*time.Second)
+	defer cancel()
+	c := rt.Vast.WithContext(ctx, st.APIKey)
+	list, err := c.ListInstances()
+	if err != nil {
+		return err
+	}
+	t := target{ID: st.InstanceID, Label: st.Label}
+	row, err := t.match(list)
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		return errors.New("foreground lease is not visible; interrupt the owning process and check the Vast console")
+	}
+	t.ID = row.ID
+	if err := requestStop(st.Owner); err != nil {
+		return err
+	}
+	for {
+		unlock, err := acquire("session")
+		if err == nil {
+			defer unlock()
+			if remaining, err := rt.recorded(); err != nil || remaining != nil {
+				return errors.New("session ended with unresolved cleanup; retry vastly down")
+			}
+			if err := verifyAbsent(ctx, c, t); err != nil {
+				return err
+			}
+			fmt.Fprintf(rt.out(), "stopped session; instance %d destroyed\n", t.ID)
+			return nil
+		}
+		if !errors.Is(err, errBusy) {
+			return err
+		}
+		if err := wait(ctx, 100*time.Millisecond); err != nil {
+			return fmt.Errorf("session stop unconfirmed; check the Vast console: %w", err)
+		}
+	}
+}
+
+func (rt *Runtime) downTargets(all bool, wantID int64, st *State) error {
+	j, err := rt.readCleanup()
+	if err != nil {
+		return err
+	}
+	list, err := rt.Vast.ListInstances()
+	if err != nil {
+		return err
+	}
+	targets := map[int64]string{}
+	for id, label := range j.Pending {
+		if all || id == wantID {
+			targets[id] = label
+		}
+	}
+	for _, row := range list {
+		if !vast.IsVastlyLabel(row.Label) || (wantID != 0 && row.ID != wantID) {
+			continue
+		}
+		if label, ok := targets[row.ID]; ok && label != row.Label {
+			return fmt.Errorf("pending cleanup label changed for %d", row.ID)
+		}
+		targets[row.ID] = row.Label
+	}
+	var recordedID int64
+	if st != nil && all {
+		row, err := (target{ID: st.InstanceID, Label: st.Label}).match(list)
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			return errors.New("recorded lease invisible; reconcile it with vastly down first")
+		}
+		recordedID = row.ID
+	}
+	ids := make([]int64, 0, len(targets))
+	for id := range targets {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	if len(ids) == 0 {
+		if wantID != 0 {
+			return fmt.Errorf("no matching vastly instance %d", wantID)
+		}
+		if len(j.Pending) > 0 {
+			return fmt.Errorf("pending cleanup %v; retry vastly down <id>", j.Pending)
+		}
+		fmt.Fprintln(rt.out(), "no vastly instances")
+		return nil
+	}
+	if !all && wantID == 0 {
+		return fmt.Errorf("no recorded session; select vastly down <id> from %v or use --all", ids)
+	}
+	if all && rt.ConfirmAll != nil {
+		if err := rt.ConfirmAll(ids); err != nil {
+			return err
+		}
+	}
+	var failures []error
+	for _, id := range ids {
+		if id == recordedID {
+			if err := rt.destroyRecorded(st); err != nil {
+				failures = append(failures, err)
+			}
+			continue
+		}
+		label := targets[id]
+		if st != nil && st.Label == label {
+			return fmt.Errorf("label %s belongs to the recorded lease; use vastly down", label)
+		}
+		_, retry := j.Pending[id]
+		err := rt.remove(target{ID: id, Label: label}, retry, "", func(t target) error { j.Pending[t.ID] = t.Label; return j.save() })
+		if err != nil {
+			failures = append(failures, fmt.Errorf("cleanup unverified; check the Vast console and retry vastly down %d: %w", id, err))
+			continue
+		}
+		delete(j.Pending, id)
+		if err := j.save(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		fmt.Fprintf(rt.out(), "destroyed %d\n", id)
+	}
+	return errors.Join(failures...)
+}

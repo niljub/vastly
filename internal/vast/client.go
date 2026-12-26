@@ -2,19 +2,46 @@ package vast
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
 
 type Client struct {
+	ctx        context.Context
+	secrets    []string
 	BaseURL    string
 	APIKey     string
 	HTTPClient *http.Client
+}
+
+// WithContext returns an independent view. Cleanup always uses a fresh budget.
+func (c *Client) WithContext(ctx context.Context, secrets ...string) *Client {
+	copy := *c
+	copy.ctx = ctx
+	copy.secrets = append(append([]string{}, c.secrets...), secrets...)
+	return &copy
+}
+
+func (c *Client) context() context.Context {
+	if c.ctx != nil {
+		return c.ctx
+	}
+	return context.Background()
+}
+
+func (c *Client) redact(msg string) string {
+	for _, key := range append([]string{c.APIKey, os.Getenv("HF_TOKEN"), os.Getenv("HUGGING_FACE_HUB_TOKEN"), os.Getenv("OPENAI_API_KEY")}, c.secrets...) {
+		msg = redactSecret(msg, key)
+	}
+	return msg
 }
 
 func New(baseURL, apiKey string) *Client {
@@ -22,7 +49,8 @@ func New(baseURL, apiKey string) *Client {
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		APIKey:  apiKey,
 		HTTPClient: &http.Client{
-			Timeout: 45 * time.Second,
+			Timeout:       45 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
 }
@@ -107,6 +135,7 @@ func (c *Client) SearchOffers(f Filter) ([]Offer, error) {
 		"order":     [][]string{{"dph_total", "asc"}},
 	}
 	if f.DiskGB > 0 {
+		body["allocated_storage"] = f.DiskGB
 		body["disk_space"] = map[string]any{"gte": f.DiskGB}
 	}
 	if f.MinComputeCap > 0 {
@@ -130,6 +159,9 @@ func (c *Client) SearchOffers(f Filter) ([]Offer, error) {
 	if f.CPUArch != "" {
 		body["cpu_arch"] = map[string]any{"eq": f.CPUArch}
 	}
+	if f.MaxPrice <= 0 || math.IsNaN(f.MaxPrice) || math.IsInf(f.MaxPrice, 0) {
+		return nil, fmt.Errorf("max price must be finite and positive")
+	}
 	var resp SearchResponse
 	if err := c.doJSON(http.MethodPost, "/api/v0/bundles/", body, &resp); err != nil {
 		return nil, err
@@ -152,7 +184,7 @@ func (c *Client) CreateInstance(offerID int64, req CreateRequest) (int64, error)
 	if err := c.doJSON(http.MethodPut, fmt.Sprintf("/api/v0/asks/%d/", offerID), req, &resp); err != nil {
 		return 0, err
 	}
-	if !resp.Success {
+	if !resp.Success || resp.Error != "" {
 		msg := resp.Msg
 		if msg == "" {
 			msg = resp.Error
@@ -160,9 +192,9 @@ func (c *Client) CreateInstance(offerID int64, req CreateRequest) (int64, error)
 		if msg == "" {
 			msg = "create rejected"
 		}
-		return 0, fmt.Errorf("vast create rejected: %s", msg)
+		return 0, fmt.Errorf("vast create rejected: %s", c.redact(msg))
 	}
-	if resp.NewContract == 0 {
+	if resp.NewContract <= 0 {
 		msg := resp.Msg
 		if msg == "" {
 			msg = resp.Error
@@ -170,7 +202,7 @@ func (c *Client) CreateInstance(offerID int64, req CreateRequest) (int64, error)
 		if msg == "" {
 			msg = "create instance returned no id"
 		}
-		return 0, &AmbiguousCreateError{Msg: msg}
+		return 0, &AmbiguousCreateError{Msg: c.redact(msg)}
 	}
 	return resp.NewContract, nil
 }
@@ -193,39 +225,50 @@ func IsAmbiguousCreate(err error) bool {
 	return errors.As(err, &amb)
 }
 
+// Invalid inventory is never evidence of absence. A missing ID must not
+// silently turn a live contract into a different (zero) contract.
+var ErrInventory = errors.New("invalid instance inventory")
+
+func decodeInstances(raw []byte, detail bool) ([]Instance, error) {
+	var wrap struct {
+		Success   json.RawMessage `json:"success"`
+		Error     json.RawMessage `json:"error"`
+		Instances json.RawMessage `json:"instances"`
+	}
+	if json.Unmarshal(raw, &wrap) != nil || len(wrap.Instances) == 0 || (len(wrap.Success) > 0 && string(wrap.Success) != "true") || (len(wrap.Error) > 0 && string(wrap.Error) != "null" && string(wrap.Error) != `""`) {
+		return nil, fmt.Errorf("%w: incomplete or failed response", ErrInventory)
+	}
+	data := wrap.Instances
+	if detail && data[0] == '{' {
+		data = append(append([]byte{'['}, data...), ']')
+	}
+	var list []Instance
+	if json.Unmarshal(data, &list) != nil || list == nil || (detail && len(list) != 1) {
+		return nil, fmt.Errorf("%w: missing or ambiguous list", ErrInventory)
+	}
+	seen := make(map[int64]bool, len(list))
+	for _, inst := range list {
+		if inst.ID <= 0 || seen[inst.ID] || strings.TrimSpace(inst.ActualStatus) == "" {
+			return nil, fmt.Errorf("%w: missing status, invalid or duplicate id %d", ErrInventory, inst.ID)
+		}
+		seen[inst.ID] = true
+	}
+	return list, nil
+}
+
 func (c *Client) GetInstance(id int64) (*Instance, error) {
 	raw, err := c.do(http.MethodGet, fmt.Sprintf("/api/v0/instances/%d/", id), nil)
 	if err != nil {
 		return nil, err
 	}
-	var wrap struct {
-		Instances json.RawMessage `json:"instances"`
-	}
-	if err := json.Unmarshal(raw, &wrap); err != nil {
+	list, err := decodeInstances(raw, true)
+	if err != nil {
 		return nil, err
 	}
-	if len(wrap.Instances) == 0 || string(wrap.Instances) == "null" {
-		return nil, fmt.Errorf("instance %d not found", id)
+	if list[0].ID != id {
+		return nil, fmt.Errorf("%w: requested %d but received %d", ErrInventory, id, list[0].ID)
 	}
-	var inst Instance
-	if wrap.Instances[0] == '[' {
-		var arr []Instance
-		if err := json.Unmarshal(wrap.Instances, &arr); err != nil {
-			return nil, err
-		}
-		if len(arr) == 0 {
-			return nil, fmt.Errorf("instance %d not found", id)
-		}
-		inst = arr[0]
-	} else {
-		if err := json.Unmarshal(wrap.Instances, &inst); err != nil {
-			return nil, err
-		}
-	}
-	if inst.ID == 0 {
-		inst.ID = id
-	}
-	return &inst, nil
+	return &list[0], nil
 }
 
 func (c *Client) ListInstances() ([]Instance, error) {
@@ -233,27 +276,7 @@ func (c *Client) ListInstances() ([]Instance, error) {
 	if err != nil {
 		return nil, err
 	}
-	var wrap struct {
-		Success   *bool       `json:"success"`
-		Instances *[]Instance `json:"instances"`
-	}
-	if err := json.Unmarshal(raw, &wrap); err != nil {
-		return nil, fmt.Errorf("vast instances: malformed response")
-	}
-	if wrap.Success != nil && !*wrap.Success {
-		return nil, fmt.Errorf("vast instances: unsuccessful response")
-	}
-	if wrap.Instances == nil {
-		return nil, fmt.Errorf("vast instances: missing instances list")
-	}
-	seen := map[int64]string{}
-	for _, inst := range *wrap.Instances {
-		if prev, ok := seen[inst.ID]; ok && prev != inst.ActualStatus {
-			return nil, fmt.Errorf("vast instances: conflicting rows for %d", inst.ID)
-		}
-		seen[inst.ID] = inst.ActualStatus
-	}
-	return *wrap.Instances, nil
+	return decodeInstances(raw, false)
 }
 
 func (c *Client) DestroyInstance(id int64) error {
@@ -272,10 +295,7 @@ func (c *Client) DestroyInstance(id int64) error {
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return fmt.Errorf("vast destroy: malformed response")
 	}
-	if resp.Error == "not_found" {
-		return nil
-	}
-	if resp.Success != nil && !*resp.Success {
+	if resp.Success == nil || !*resp.Success || resp.Error != "" {
 		msg := resp.Msg
 		if msg == "" {
 			msg = resp.Error
@@ -283,7 +303,7 @@ func (c *Client) DestroyInstance(id int64) error {
 		if msg == "" {
 			msg = "destroy rejected"
 		}
-		return fmt.Errorf("vast destroy failed: %s", msg)
+		return fmt.Errorf("vast destroy failed: %s", c.redact(msg))
 	}
 	return nil
 }
@@ -296,8 +316,7 @@ func IsGone(err error) bool {
 	if errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound {
 		return true
 	}
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "http 404") || strings.Contains(s, "not found") || strings.Contains(s, "not_found")
+	return err.Error() == "vast.ai HTTP 404"
 }
 
 // HTTPError is a Vast API failure. The message includes status and response
@@ -331,7 +350,14 @@ func IsAuthError(err error) bool {
 	if errors.As(err, &httpErr) {
 		return httpErr.Status == http.StatusUnauthorized || httpErr.Status == http.StatusForbidden
 	}
-	return strings.Contains(strings.ToLower(err.Error()), "authentication failed")
+	return false
+}
+
+// A rate limit refuses this request but must never trigger an immediate retry.
+// Contradictory success evidence is classified as ambiguous by do.
+func IsCreateRefused(err error) bool {
+	var httpErr *HTTPError
+	return IsAuthError(err) || IsCreateRetryable(err) || (errors.As(err, &httpErr) && httpErr.Status == http.StatusTooManyRequests)
 }
 
 // IsCreateRetryable reports a definitive offer-specific refusal. Ambiguous
@@ -344,7 +370,8 @@ func IsCreateRetryable(err error) bool {
 	if errors.As(err, &httpErr) {
 		switch httpErr.Status {
 		case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusGone:
-			return true
+			msg := strings.ToLower(httpErr.Msg)
+			return strings.Contains(msg, "offer") && (strings.Contains(msg, "unavailable") || strings.Contains(msg, "no longer available") || strings.Contains(msg, "already rented") || strings.Contains(msg, "not found"))
 		}
 	}
 	return false
@@ -373,11 +400,7 @@ func vastResponseMsg(raw []byte) string {
 			return strings.TrimSpace(wrap.Detail)
 		}
 	}
-	s := strings.TrimSpace(string(raw))
-	if len(s) > 300 {
-		s = s[:300]
-	}
-	return s
+	return "unexpected provider response"
 }
 
 func (c *Client) FetchLogs(id int64) (string, error) {
@@ -393,29 +416,41 @@ func (c *Client) FetchLogs(id int64) (string, error) {
 		return "", fmt.Errorf("vast logs: empty result url")
 	}
 	var last error
-	for i := 0; i < 8; i++ {
-		req, err := http.NewRequest(http.MethodGet, resp.ResultURL, nil)
+	for i := 0; i < 2; i++ {
+		req, err := http.NewRequestWithContext(c.context(), http.MethodGet, resp.ResultURL, nil)
 		if err != nil {
 			return "", err
 		}
 		httpResp, err := c.HTTPClient.Do(req)
 		if err != nil {
 			last = err
-			time.Sleep(300 * time.Millisecond)
+			select {
+			case <-c.context().Done():
+				return "", c.context().Err()
+			case <-time.After(300 * time.Millisecond):
+			}
 			continue
 		}
 		body, err := io.ReadAll(io.LimitReader(httpResp.Body, 2<<20))
 		_ = httpResp.Body.Close()
 		if err != nil {
 			last = err
-			time.Sleep(300 * time.Millisecond)
+			select {
+			case <-c.context().Done():
+				return "", c.context().Err()
+			case <-time.After(300 * time.Millisecond):
+			}
 			continue
 		}
 		if httpResp.StatusCode == 200 {
 			return string(body), nil
 		}
 		last = fmt.Errorf("vast logs HTTP %d", httpResp.StatusCode)
-		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-c.context().Done():
+			return "", c.context().Err()
+		case <-time.After(300 * time.Millisecond):
+		}
 	}
 	if last == nil {
 		last = fmt.Errorf("vast logs timeout")
@@ -474,7 +509,7 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 		}
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, c.BaseURL+path, body)
+	req, err := http.NewRequestWithContext(c.context(), method, c.BaseURL+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -488,12 +523,21 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
 	if err != nil {
 		return nil, err
 	}
+	if len(raw) > 8<<20 {
+		return nil, fmt.Errorf("oversized provider response")
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := redactSecret(vastResponseMsg(raw), c.APIKey)
+		msg := c.redact(vastResponseMsg(raw))
+		if strings.HasPrefix(path, "/api/v0/asks/") {
+			var reply CreateResponse
+			if json.Unmarshal(raw, &reply) == nil && (reply.NewContract != 0 || reply.Success) {
+				return nil, &AmbiguousCreateError{Msg: "inconsistent create response"}
+			}
+		}
 		return nil, &HTTPError{Status: resp.StatusCode, Msg: msg}
 	}
 	return raw, nil
@@ -504,5 +548,5 @@ func LabelFor(id string) string {
 }
 
 func IsVastlyLabel(label string) bool {
-	return strings.HasPrefix(label, "vastly-")
+	return strings.HasPrefix(label, "vastly-") && len(label) > len("vastly-") && !strings.ContainsAny(label, " \t\r\n")
 }

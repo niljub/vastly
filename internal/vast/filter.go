@@ -2,6 +2,7 @@ package vast
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -18,6 +19,7 @@ type Filter struct {
 	MinMemBW        float64 // GB/s
 	MinReliability  float64
 	MinInetDownMbps float64
+	MinRealDownMBps float64 // cached measurements, not advertised speeds
 	RequireVerified bool
 	CPUArch         string // empty means any; default amd64
 	AllowCMP        bool
@@ -57,20 +59,33 @@ func (o Offer) IsCMP() bool {
 	return strings.Contains(strings.ToUpper(o.GPUName), "CMP")
 }
 
+func validOfferNumbers(o Offer) bool {
+	for _, v := range []float64{o.GPURAM, o.GPUTotalRAM, o.DPHTotal, o.DiskSpace, o.CUDAMaxGood, o.GPUMemBW, o.ReliabilityScore(), o.InetDown} {
+		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return false
+		}
+	}
+	return o.GPURAM > 0 && o.DPHTotal > 0 && o.ReliabilityScore() <= 1
+}
+
 func FilterOffers(offers []Offer, f Filter) []Offer {
 	out := make([]Offer, 0, len(offers))
 	for _, o := range offers {
-		if o.ID <= 0 || !o.Rentable {
+		if o.ID <= 0 || !o.Rentable || o.NumGPUs <= 0 || strings.TrimSpace(o.GPUName) == "" || !validOfferNumbers(o) {
 			continue
 		}
-		usable := o.VRAMMB()
+		// No launch plan enables tensor parallelism. Require a fit on one device.
+		usable := o.GPURAM
+		if o.GPUTotalRAM > 0 {
+			usable = min(usable, o.GPUTotalRAM/float64(o.NumGPUs))
+		}
 		if f.VRAMUsable > 0 && f.VRAMUsable < 1 {
 			usable *= f.VRAMUsable
 		}
-		if f.MinVRAMMB > 0 && (o.VRAMMB() <= 0 || usable < float64(f.MinVRAMMB)) {
+		if usable < float64(f.MinVRAMMB) {
 			continue
 		}
-		if o.DPHTotal <= 0 || (f.MaxPrice > 0 && o.DPHTotal > f.MaxPrice) {
+		if f.MaxPrice > 0 && o.DPHTotal > f.MaxPrice {
 			continue
 		}
 		if f.DiskGB > 0 && (o.DiskSpace <= 0 || o.DiskSpace < float64(f.DiskGB)) {
@@ -79,7 +94,7 @@ func FilterOffers(offers []Offer, f Filter) []Offer {
 		if f.MinComputeCap > 0 && o.ComputeCap < f.MinComputeCap {
 			continue
 		}
-		if f.MinCUDA > 0 && o.CUDAMaxGood > 0 && o.CUDAMaxGood < f.MinCUDA {
+		if f.MinCUDA > 0 && o.CUDAMaxGood < f.MinCUDA {
 			continue
 		}
 		if f.MinMemBW > 0 && o.GPUMemBW < f.MinMemBW {
@@ -94,7 +109,7 @@ func FilterOffers(offers []Offer, f Filter) []Offer {
 		if f.RequireVerified && !strings.EqualFold(o.Verification, "verified") {
 			continue
 		}
-		if f.CPUArch != "" && o.CPUArch != "" && !strings.EqualFold(o.CPUArch, f.CPUArch) {
+		if f.CPUArch != "" && !strings.EqualFold(o.CPUArch, f.CPUArch) {
 			continue
 		}
 		if !f.AllowCMP && o.IsCMP() {
@@ -236,6 +251,8 @@ type PriceRange struct {
 	ETALow        time.Duration
 	ETAHigh       time.Duration
 	CheapestOffer Offer
+	TypicalOffer  Offer
+	FastestOffer  Offer
 	ChosenOffer   Offer
 }
 
@@ -290,6 +307,8 @@ func SummarizePricesOpts(offers []Offer, opt RankOpts) PriceRange {
 		ETALow:        low,
 		ETAHigh:       high,
 		CheapestOffer: cheapest,
+		TypicalOffer:  typical,
+		FastestOffer:  fastest,
 		ChosenOffer:   chosen,
 	}
 }

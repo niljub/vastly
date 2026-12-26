@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/niljub/vastly/internal/config"
@@ -12,6 +13,7 @@ import (
 
 type Model struct {
 	Name           string   `json:"name"`
+	Revision       string   `json:"revision,omitempty"`
 	Repo           string   `json:"repo"`
 	Backend        string   `json:"backend"` // llamacpp | vllm
 	Quant          string   `json:"quant,omitempty"`
@@ -139,9 +141,14 @@ func All() ([]Model, error) {
 		seen[strings.ToLower(m.Name)] = true
 	}
 	for _, m := range user {
-		if seen[strings.ToLower(m.Name)] {
-			continue
+		name := strings.ToLower(m.Name)
+		if seen[name] {
+			if ReservedName(m.Name) {
+				continue
+			}
+			return nil, fmt.Errorf("duplicate user alias %q in models file", m.Name)
 		}
+		seen[name] = true
 		out = append(out, m)
 	}
 	return out, nil
@@ -160,8 +167,13 @@ func LookupSpec(name, quant string) (Model, error) {
 	quant = strings.TrimSpace(quant)
 	if strings.Contains(want, "/") {
 		var repoMatches []Model
+		knownRepo := false
 		for _, m := range all {
-			if strings.ToLower(m.Repo) == want && (quant == "" || strings.EqualFold(m.Quant, quant)) {
+			if strings.ToLower(m.Repo) != want {
+				continue
+			}
+			knownRepo = true
+			if quant == "" || strings.EqualFold(m.Quant, quant) {
 				repoMatches = append(repoMatches, m)
 			}
 		}
@@ -171,26 +183,17 @@ func LookupSpec(name, quant string) (Model, error) {
 		if len(repoMatches) > 1 {
 			return Model{}, fmt.Errorf("repo %s has several entries; pass --quant", name)
 		}
+		if knownRepo {
+			return Model{}, fmt.Errorf("repo %s has no quant %q", name, quant)
+		}
 	}
 	for _, m := range all {
 		if strings.ToLower(m.Name) == want {
-			if quant != "" && m.Quant != "" && !strings.EqualFold(m.Quant, quant) {
+			if quant != "" && !strings.EqualFold(m.Quant, quant) {
 				return Model{}, fmt.Errorf("model %s is quant %s, not %s", m.Name, m.Quant, quant)
 			}
 			return m, nil
 		}
-	}
-	var matches []Model
-	for _, m := range all {
-		if strings.ToLower(m.Repo) == want && (quant == "" || strings.EqualFold(m.Quant, quant)) {
-			matches = append(matches, m)
-		}
-	}
-	if len(matches) == 1 {
-		return matches[0], nil
-	}
-	if len(matches) > 1 {
-		return Model{}, fmt.Errorf("repo %s has several entries; pass --quant", name)
 	}
 	return Model{}, fmt.Errorf("unknown model %q (run vastly models)", name)
 }
@@ -204,7 +207,18 @@ func ReservedName(name string) bool {
 	return false
 }
 
-func Add(m Model) error {
+var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._+/-]*$`)
+
+func ValidName(name string) bool { return validName.MatchString(name) }
+
+func Add(m Model) error { return SaveModel(m, false) }
+
+// SaveModel only allows overwriting an existing alias with explicit consent.
+func SaveModel(m Model, replace bool) error {
+	if !ValidName(m.Name) {
+		return fmt.Errorf("invalid model name %q", m.Name)
+	}
+
 	if ReservedName(m.Name) {
 		return fmt.Errorf("name %q is reserved for a shipped model", m.Name)
 	}
@@ -214,6 +228,9 @@ func Add(m Model) error {
 	}
 	for i, existing := range user {
 		if strings.EqualFold(existing.Name, m.Name) {
+			if !replace {
+				return fmt.Errorf("alias %q already names %s; pass --replace to replace it", m.Name, existing.Repo)
+			}
 			user[i] = m
 			return SaveUser(user)
 		}

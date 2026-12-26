@@ -221,3 +221,42 @@ func TestSummarizeEmpty(t *testing.T) {
 		t.Fatal(pr)
 	}
 }
+
+func TestSingleDeviceFitAndMissingCapacity(t *testing.T) {
+	f := DefaultFilter("vllm")
+	f.MinVRAMMB = 16174
+	f.MaxPrice = 1.20
+	f.DiskGB = 56
+	good := goodOffer(1, "gpu", 0.55, 20, 800, 1000, 890)
+	good.NumGPUs = 2
+	good.GPURAM = 17972
+	good.GPUTotalRAM = 2 * good.GPURAM
+	if fit := FilterOffers([]Offer{good}, f); len(fit) != 1 {
+		t.Fatal("single GPU fits with 90% utilization")
+	}
+	for i, mutate := range []func(*Offer){
+		func(o *Offer) { o.GPURAM = 16384; o.GPUTotalRAM = 32768 },
+		func(o *Offer) { o.GPURAM = 17971; o.GPUTotalRAM = 2 * o.GPURAM },
+		func(o *Offer) { o.NumGPUs = 0 }, func(o *Offer) { o.GPURAM = 0 },
+		func(o *Offer) { o.CUDAMaxGood = 0 }, func(o *Offer) { o.CPUArch = "" },
+		func(o *Offer) { o.GPUName = "" }, func(o *Offer) { o.GPUTotalRAM = 12000 },
+	} {
+		bad := good
+		mutate(&bad)
+		if fit := FilterOffers([]Offer{bad}, f); len(fit) != 0 {
+			t.Errorf("accepted case %d: %+v", i, bad)
+		}
+	}
+}
+
+func TestPriceSummaryCarriesActualDCMarkers(t *testing.T) {
+	cheap := goodOffer(1, "gpu", .10, 1, 800, 1200, 850)
+	mid := goodOffer(2, "gpu", .40, 2, 800, 800, 850)
+	mid.Datacenter = true
+	fast := goodOffer(3, "gpu", .90, 30, 800, 800, 850)
+	fast.Datacenter = true
+	pr := SummarizePrices([]Offer{fast, cheap, mid}, 9_800_000_000)
+	if pr.ChosenOffer.ID != cheap.ID || pr.TypicalOffer.ID != mid.ID || pr.FastestOffer.ID != fast.ID || !pr.TypicalOffer.IsDatacenter() || !pr.FastestOffer.IsDatacenter() {
+		t.Fatalf("%+v", pr)
+	}
+}

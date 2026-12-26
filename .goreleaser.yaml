@@ -19,7 +19,7 @@ builds:
       - amd64
       - arm64
     ldflags:
-      - -s -w -X main.version={{.Version}}
+      - -s -w -X main.version=v{{.Version}}
 
 archives:
   - id: default
@@ -40,6 +40,11 @@ archives:
           owner: root
           group: root
           mtime: "{{ .CommitDate }}"
+      - src: THIRD_PARTY_NOTICES
+        info:
+          owner: root
+          group: root
+          mtime: "{{ .CommitDate }}"
       - src: README*
         info:
           owner: root
@@ -53,5 +58,5 @@ changelog:
   disable: false
 
 release:
-  draft: false
+  draft: true
   prerelease: auto

@@ -85,16 +85,35 @@ func SaveToolResult(name, backend, status string) error {
 	return os.WriteFile(path, b, 0o600)
 }
 
-// ToolsStatus returns the measured result when present, otherwise the shipped
-// catalog value, otherwise unknown.
-func ToolsStatus(m Model) string {
+// ToolIndex indexes all measured statuses once for the full listing.
+type ToolIndex map[[2]string]string
+
+func toolKey(name, backend string) [2]string {
+	return [2]string{strings.ToLower(name), strings.ToLower(backend)}
+}
+
+func LoadToolIndex() (ToolIndex, error) {
 	recs, err := LoadToolResults()
-	if err == nil {
-		for _, r := range recs {
-			if strings.EqualFold(r.Name, m.Name) && strings.EqualFold(r.Backend, m.Backend) && r.Status != "" {
-				return r.Status
-			}
+	if err != nil {
+		return nil, err
+	}
+	index := make(ToolIndex, len(recs))
+	for _, r := range recs {
+		if r.Status != "" {
+			index[toolKey(r.Name, r.Backend)] = r.Status
 		}
+	}
+	return index, nil
+}
+
+func ToolsStatus(m Model) string {
+	index, _ := LoadToolIndex()
+	return index.Status(m)
+}
+
+func (index ToolIndex) Status(m Model) string {
+	if s := index[toolKey(m.Name, m.Backend)]; s != "" {
+		return s
 	}
 	if m.Tools != "" {
 		return m.Tools

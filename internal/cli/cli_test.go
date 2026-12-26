@@ -3,15 +3,26 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/niljub/vastly/internal/catalog"
 	"github.com/niljub/vastly/internal/vast"
 )
+
+const testRevision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func testRange(w http.ResponseWriter, n int64) {
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", n))
+	w.WriteHeader(http.StatusPartialContent)
+	_, _ = w.Write([]byte("x"))
+}
 
 func tinyGGUF() []byte {
 	var b []byte
@@ -59,12 +70,22 @@ func TestHelpAndModelsOffline(t *testing.T) {
 }
 
 func TestPriceDryRunWithMocks(t *testing.T) {
+	var searches, denials atomic.Int32
 	dir := t.TempDir()
+	t.Chdir(dir)
 	t.Setenv("VASTLY_CONFIG_DIR", dir)
 	t.Setenv("VAST_API_KEY", "test-key")
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v0/bundles/", func(w http.ResponseWriter, r *http.Request) {
+		searches.Add(1)
+		var query struct {
+			Allocated int                `json:"allocated_storage"`
+			Price     map[string]float64 `json:"dph_total"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&query); err != nil || query.Allocated != 57 || query.Price["lte"] != 1.20 {
+			t.Errorf("wrong quoted allocation or cap %+v (%v)", query, err)
+		}
 		if r.Header.Get("Authorization") != "Bearer test-key" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -77,8 +98,33 @@ func TestPriceDryRunWithMocks(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	t.Setenv("VASTLY_VAST_URL", srv.URL)
+	var denySecond atomic.Bool
+	model := catalog.Defaults()[0]
 	hfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"id":"SC117/Qwen4-35B-A3B-abliterated-UD-GGUF","gated":false}`))
+		switch r.URL.Path {
+		case "/api/models/" + model.Repo:
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": model.Repo, "sha": testRevision})
+		case "/api/models/" + model.Repo + "/tree/" + testRevision:
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"type": "file", "path": model.Files[0], "size": model.FileBytes / 2},
+				{"type": "file", "path": model.Files[1], "size": model.FileBytes / 2},
+			})
+		case "/" + model.Repo + "/resolve/" + testRevision + "/" + model.Files[0]:
+			if r.Header.Get("Range") == "bytes=0-0" {
+				testRange(w, model.FileBytes/2)
+			} else {
+				_, _ = w.Write(tinyGGUF())
+			}
+		case "/" + model.Repo + "/resolve/" + testRevision + "/" + model.Files[1]:
+			if denySecond.Load() {
+				denials.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			testRange(w, model.FileBytes/2)
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer hfSrv.Close()
 	t.Setenv("VASTLY_HF_URL", hfSrv.URL)
@@ -96,26 +142,56 @@ func TestPriceDryRunWithMocks(t *testing.T) {
 	if !bytes.Contains(out, []byte("cheapest:")) || !bytes.Contains(out, []byte("offers:")) || !bytes.Contains(out, []byte("ready ~")) {
 		t.Fatalf("unexpected output: %s", out)
 	}
+	denySecond.Store(true)
+	for _, cmd := range []string{"price", "up"} {
+		if code := Run([]string{cmd, model.Name}, "test"); code == 0 {
+			t.Errorf("%s accepted denied second shard", cmd)
+		}
+	}
+	if n := denials.Load(); n != 2 {
+		t.Fatalf("expected price and up to both check access; got %d rejections", n)
+	}
+	if n := searches.Load(); n != 1 {
+		t.Fatalf("provider saw %d searches, expected only successful price", n)
+	}
 }
 
 func TestModelsAddSafetensorsMockHF(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	t.Setenv("VAST_API_KEY", "synthetic-key")
+	t.Chdir(dir)
 
 	mux := http.NewServeMux()
+	var pinned, searches atomic.Int32
+	mux.HandleFunc("/api/models/Qwen/Demo/revision/"+testRevision, func(w http.ResponseWriter, r *http.Request) {
+		pinned.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": "Qwen/Demo", "sha": testRevision})
+	})
+	mux.HandleFunc("/api/v0/bundles/", func(w http.ResponseWriter, r *http.Request) {
+		attempt := searches.Add(1)
+		ram := float64(8192)
+		if attempt > 1 {
+			ram = 16384
+		}
+		_ = json.NewEncoder(w).Encode(vast.SearchResponse{Offers: []vast.Offer{{
+			ID: 8, MachineID: 3, HostID: 7, GPUName: "demo GPU", GPURAM: ram, GPUTotalRAM: 2 * ram, NumGPUs: 2, GPUMemBW: 900, DPHTotal: .40,
+			ComputeCap: 890, CUDAMaxGood: 12.1, DiskSpace: 200, CPUArch: "amd64", Verification: "verified", Reliability2: .99, InetDown: 1000, Rentable: true,
+		}}})
+	})
 	mux.HandleFunc("/api/models/Qwen/Demo", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{
-			"id":"Qwen/Demo",
+			"id":"Qwen/Demo","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			"library_name":"transformers",
 			"tags":["safetensors"],
 			"safetensors":{"parameters":{"BF16":1000},"total":1000},
 			"siblings":[{"rfilename":"model.safetensors"},{"rfilename":"config.json"}]
 		}`))
 	})
-	mux.HandleFunc("/api/models/Qwen/Demo/tree/main", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`[{"type":"file","path":"model.safetensors","size":2000},{"type":"file","path":"config.json","size":100}]`))
+	mux.HandleFunc("/api/models/Qwen/Demo/tree/"+testRevision, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[{"type":"file","path":"model.safetensors","size":9800000000},{"type":"file","path":"config.json","size":100}]`))
 	})
-	mux.HandleFunc("/Qwen/Demo/raw/main/config.json", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/Qwen/Demo/raw/"+testRevision+"/config.json", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{
 			"architectures":["Qwen2ForCausalLM"],
 			"model_type":"qwen2",
@@ -127,15 +203,30 @@ func TestModelsAddSafetensorsMockHF(t *testing.T) {
 			"torch_dtype":"bfloat16"
 		}`))
 	})
+	mux.HandleFunc("/Qwen/Demo/resolve/"+testRevision+"/model.safetensors", func(w http.ResponseWriter, r *http.Request) { testRange(w, 9_800_000_000) })
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	t.Setenv("VASTLY_HF_URL", srv.URL)
+	t.Setenv("VASTLY_VAST_URL", srv.URL)
 
 	if code := Run([]string{"models", "add", "Qwen/Demo", "--name", "demo"}, "test"); code != 0 {
 		t.Fatalf("add exit %d", code)
 	}
+	m, err := catalog.Lookup("demo")
+	if err != nil || m.Revision != testRevision || len(m.Files) != 1 {
+		t.Fatalf("saved model %+v: %v", m, err)
+	}
 	if code := Run([]string{"models"}, "test"); code != 0 {
 		t.Fatal("models after add")
+	}
+	if Run([]string{"price", "demo"}, "test") == 0 {
+		t.Fatal("9.8 GB of weights accepted on 2x8 GiB without a sharding plan")
+	}
+	if Run([]string{"price", "Qwen/Demo"}, "test") != 0 {
+		t.Fatal("valid per-device memory rejected")
+	}
+	if pinned.Load() != 2 || searches.Load() != 2 {
+		t.Fatalf("expected two pinned checks and searches, got %d and %d", pinned.Load(), searches.Load())
 	}
 }
 
@@ -146,15 +237,15 @@ func TestModelsAddNonTTYQuantAndDuplicate(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/models/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"id":"SC117/Qwen4-35B-A3B-abliterated-UD-GGUF","library_name":"gguf","tags":["gguf"],"gguf":{"architecture":"qwen4exp"},"siblings":[{"rfilename":"UD-Q4_K_XL/a-00001-of-00002.gguf"}]}`))
+		_, _ = w.Write([]byte(`{"id":"SC117/Qwen4-35B-A3B-abliterated-UD-GGUF","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","library_name":"gguf","tags":["gguf"],"gguf":{"architecture":"qwen4exp"},"siblings":[{"rfilename":"UD-Q4_K_XL/a-00001-of-00002.gguf"}]}`))
 	})
-	mux.HandleFunc("/api/models/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/tree/main", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/models/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/tree/"+testRevision, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`[
 			{"type":"file","path":"UD-Q4_K_XL/a-00001-of-00002.gguf","size":10},
-			{"type":"file","path":"UD-Q5_K_XL/a-00001-of-00002.gguf","size":20}
+			{"type":"file","path":"UD-Q4_K_XL/a-00002-of-00002.gguf","size":20}
 		]`))
 	})
-	mux.HandleFunc("/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/main/UD-Q4_K_XL/a-00001-of-00002.gguf", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/"+testRevision+"/UD-Q4_K_XL/a-00001-of-00002.gguf", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	})
 	srv := httptest.NewServer(mux)
@@ -167,15 +258,19 @@ func TestModelsAddNonTTYQuantAndDuplicate(t *testing.T) {
 
 	mux2 := http.NewServeMux()
 	mux2.HandleFunc("/api/models/org/Demo-GGUF", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"id":"org/Demo-GGUF","library_name":"gguf","tags":["gguf"],"siblings":[{"rfilename":"Q4_K_M/m.gguf"},{"rfilename":"Q5_K_M/m.gguf"}]}`))
+		_, _ = w.Write([]byte(`{"id":"org/Demo-GGUF","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","library_name":"gguf","tags":["gguf"],"siblings":[{"rfilename":"Q4_K_M/m.gguf"},{"rfilename":"Q5_K_M/m.gguf"}]}`))
 	})
-	mux2.HandleFunc("/api/models/org/Demo-GGUF/tree/main", func(w http.ResponseWriter, r *http.Request) {
+	mux2.HandleFunc("/api/models/org/Demo-GGUF/tree/"+testRevision, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`[
 			{"type":"file","path":"Q4_K_M/m.gguf","size":1000},
 			{"type":"file","path":"Q5_K_M/m.gguf","size":2000}
 		]`))
 	})
-	mux2.HandleFunc("/org/Demo-GGUF/resolve/main/Q4_K_M/m.gguf", func(w http.ResponseWriter, r *http.Request) {
+	mux2.HandleFunc("/org/Demo-GGUF/resolve/"+testRevision+"/Q4_K_M/m.gguf", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "bytes=0-0" {
+			testRange(w, 1000)
+			return
+		}
 		_, _ = w.Write(tinyGGUF())
 	})
 	srv2 := httptest.NewServer(mux2)
@@ -199,6 +294,8 @@ func TestCLIErrorRedactsCanaries(t *testing.T) {
 }
 
 func TestUpRejectsDirectFlag(t *testing.T) {
+	t.Setenv("VASTLY_CONFIG_DIR", t.TempDir())
+	t.Setenv("VAST_API_KEY", "test-key")
 	if code := Run([]string{"up", "qwen4-35b-abliterated", "--direct", "--yes"}, "test"); code == 0 {
 		t.Fatal("direct mode must not be accepted")
 	}
@@ -211,5 +308,29 @@ func TestUpRejectsDirectFlag(t *testing.T) {
 	out, _ := io.ReadAll(r)
 	if bytes.Contains(out, []byte("--direct")) || bytes.Contains(bytes.ToLower(out), []byte("public port")) {
 		t.Fatalf("help still mentions direct mode: %s", out)
+	}
+}
+
+func TestInvalidRentalInputsStopBeforeRequests(t *testing.T) {
+	t.Setenv("VASTLY_CONFIG_DIR", t.TempDir())
+	t.Setenv("VAST_API_KEY", "test-key")
+	var requests atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); http.Error(w, "unexpected", 500) }))
+	defer mock.Close()
+	t.Setenv("VASTLY_HF_URL", mock.URL)
+	t.Setenv("VASTLY_VAST_URL", mock.URL)
+	for _, cmd := range []string{"price", "up"} {
+		flags := []string{"--max-price=0", "--max-price=-1", "--max-price=NaN", "--max-price=Inf", "--disk=-1", "--context=-1", "--min-cuda=NaN"}
+		if cmd == "up" {
+			flags = append(flags, "--replace-id=0", "--min-real-down=-2", "--timeout=0", "--pull-stall=-1s")
+		}
+		for _, flag := range flags {
+			if Run([]string{cmd, "qwen2.5-coder-7b", flag}, "test") == 0 {
+				t.Errorf("%s accepted %s", cmd, flag)
+			}
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("invalid input made %d requests", requests.Load())
 	}
 }

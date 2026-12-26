@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -111,8 +112,8 @@ func formatShortETA(d time.Duration) string {
 	return fmt.Sprintf("%dm", m)
 }
 
-func measureDownload(client *ssh.Client) (int64, error) {
-	out, err := sshx.Run(client, duCommand, 8*time.Second)
+func measureDownload(ctx context.Context, client *ssh.Client) (int64, error) {
+	out, err := sshx.RunContext(ctx, client, duCommand, 8*time.Second)
 	if err != nil {
 		return 0, err
 	}

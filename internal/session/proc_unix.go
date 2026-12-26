@@ -3,10 +3,13 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 func notifySignals() []os.Signal {
@@ -28,12 +31,18 @@ func processAlive(pid int) bool {
 	return stat[i+2] != 'Z'
 }
 
-func interruptUp(pid int) error {
-	_ = requestStop()
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return nil
+func lockFile(f *os.File) error {
+	err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		return errBusy
 	}
-	_ = proc.Signal(os.Interrupt)
-	return nil
+	return err
+}
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }

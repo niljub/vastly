@@ -1,8 +1,11 @@
 package launch
 
 import (
+	"context"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/niljub/vastly/internal/catalog"
 )
@@ -57,5 +60,80 @@ func TestOnstartLlamaAndVLLM(t *testing.T) {
 		if strings.HasPrefix(k, "-p ") {
 			t.Fatalf("public port mapping must not be requested: %s", k)
 		}
+	}
+}
+
+func TestLaunchPinsPreparedModel(t *testing.T) {
+	for _, m := range catalog.Defaults() {
+		m.Revision = strings.Repeat("a", 40)
+		script := Onstart(m, 8192, "synthetic-key", "")
+		if strings.Contains(script, "HF_TOKEN") || strings.Contains(script, "HUGGING_FACE_HUB_TOKEN") {
+			t.Fatal("public model launch contains model-host credential")
+		}
+		if m.Backend == "llamacpp" {
+			if strings.Count(script, "/resolve/"+m.Revision+"/") != len(m.Files) || strings.Contains(script, "--hf-repo") || !strings.Contains(script, "--alias '"+m.Name+"'") {
+				t.Fatal("GGUF must load only checked artifacts and advertise the exported alias")
+			}
+		} else if !strings.Contains(script, "--revision '"+m.Revision+"'") {
+			t.Fatal("vLLM must use prepared revision")
+		}
+	}
+}
+
+// Use shell functions for every command in the snippet. An empty PATH also
+// prevents the shell from reaching a real program if the snippet changes.
+func TestWatchdogLease(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("requires bash")
+	}
+	for _, tc := range []struct {
+		name, age, status string
+		deletes           int
+		want              string
+	}{
+		{"healthy", "900", "200", 0, "healthy"},
+		{"gone", "901", "404", 1, "GET"},
+		{"still-present", "901", "200", 3, "exhausted retries"},
+		{"unavailable", "901", "503", 3, "exhausted retries"},
+		{"missing-key", "901", "503", 0, "watchdog unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const fake = `set -euo pipefail
+touch(){ :; }
+ticks=0
+sleep(){
+  if [ "$1" = 30 ]; then
+    ticks=$((ticks+1))
+    if [ "$ticks" -gt 1 ]; then echo healthy; exit 0; fi
+  fi
+}
+date(){ echo "$AGE"; }
+stat(){ echo 0; }
+curl(){
+  case " $* " in
+    *" --connect-timeout 5 --max-time 15 "*) ;;
+    *) echo unbounded >&2; return 1;;
+  esac
+  case " $* " in
+    *" -X DELETE "*) echo DELETE >&2; echo 200;;
+    *" -X GET "*) echo GET >&2; echo "$STATUS";;
+    *) return 1;;
+  esac
+}
+`
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			script := strings.ReplaceAll(watchdogScript(), "https://console.vast.ai", "http://127.0.0.1:1")
+			cmd := exec.CommandContext(ctx, bash, "-c", fake+script+"wait $!\n")
+			cmd.Env = []string{"PATH=/nonexistent", "AGE=" + tc.age, "STATUS=" + tc.status, "CONTAINER_ID=23"}
+			if tc.name != "missing-key" {
+				cmd.Env = append(cmd.Env, "CONTAINER_API_KEY=synthetic")
+			}
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != (tc.deletes == 3 || tc.name == "missing-key") || strings.Count(string(out), "DELETE") != tc.deletes || !strings.Contains(string(out), tc.want) || strings.Contains(string(out), "synthetic") {
+				t.Fatalf("unexpected watchdog outcome %q (%v)", out, err)
+			}
+		})
 	}
 }
