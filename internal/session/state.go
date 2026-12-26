@@ -18,6 +18,7 @@ type State struct {
 	Owner      string  `json:"owner,omitempty"`
 	EnvPath    string  `json:"env_path,omitempty"`
 	Deleting   bool    `json:"deleting,omitempty"`
+	Ambiguous  bool    `json:"ambiguous,omitempty"` // ID from a contradictory create reply
 	Quote      float64 `json:"quote,omitempty"`
 	InstanceID int64   `json:"instance_id"`
 	Label      string  `json:"label"`
@@ -31,6 +32,8 @@ type State struct {
 	DPHTotal   float64 `json:"dph_total"`
 	SSHHost    string  `json:"ssh_host,omitempty"`
 	SSHPort    int     `json:"ssh_port,omitempty"`
+
+	unseen bool // created by this process and not yet returned by Vast
 }
 
 func Load() (*State, error) {

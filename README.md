@@ -105,6 +105,10 @@ print a command instead of calling a tool.
   inspect the recorded ID or label in the console, and retry `vastly down`.
   Use `vastly down ID` to recover an individual target independently. Never
   delete recovery files to force a new rental.
+- If the watchdog, the console or the host already removed a recorded instance,
+  `vastly down` clears the record once Vast returns 404 for its ID and two
+  consecutive inventories omit it. A record with ID 0 never clears this way.
+  Check the console for its label.
 - `vastly down --all` can affect **every matching Vastly instance on the
   account**, including other projects. Review the targets before confirming.
   `down --all --yes` skips that prompt.

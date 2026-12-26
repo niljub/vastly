@@ -359,7 +359,7 @@ func IsGone(err error) bool {
 // HTTPError is a Vast API failure. The message includes status and response
 // text, never the API key.
 type HTTPError struct {
-	Code   string
+	Code   string // Vast error code, set only for a well-formed create refusal
 	Status int
 	Msg    string
 }
@@ -392,10 +392,22 @@ func IsAuthError(err error) bool {
 }
 
 // A rate limit refuses this request but must never trigger an immediate retry.
-// Contradictory success evidence is classified as ambiguous by do.
+// Contradictory success evidence is classified as ambiguous by do. Other
+// refusals need a documented status and Vast error code, not just any 4xx.
 func IsCreateRefused(err error) bool {
+	if IsAuthError(err) || IsCreateRetryable(err) {
+		return true
+	}
 	var httpErr *HTTPError
-	return IsAuthError(err) || IsCreateRetryable(err) || (errors.As(err, &httpErr) && httpErr.Status == http.StatusTooManyRequests)
+	if errors.As(err, &httpErr) {
+		switch httpErr.Status {
+		case http.StatusTooManyRequests:
+			return true
+		case http.StatusBadRequest, http.StatusNotFound, http.StatusGone:
+			return httpErr.Code != ""
+		}
+	}
+	return false
 }
 
 // IsCreateRetryable reports a definitive offer-specific refusal. Ambiguous
@@ -408,7 +420,8 @@ func IsCreateRetryable(err error) bool {
 	if errors.As(err, &httpErr) {
 		switch httpErr.Status {
 		case http.StatusNotFound, http.StatusGone:
-			return httpErr.Code == "no_such_ask"
+			// The documented 404 has code invalid_args and names no_such_ask in its message.
+			return httpErr.Code == "no_such_ask" || (httpErr.Code != "" && strings.Contains(httpErr.Msg, "no_such_ask"))
 		case http.StatusBadRequest:
 			msg := strings.ToLower(httpErr.Msg)
 			return strings.Contains(msg, "offer") && (strings.Contains(msg, "unavailable") || strings.Contains(msg, "no longer available") || strings.Contains(msg, "already rented") || strings.Contains(msg, "not found"))
@@ -571,18 +584,17 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 		return nil, fmt.Errorf("oversized provider response")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := c.redact(vastResponseMsg(raw))
+		httpErr := &HTTPError{Status: resp.StatusCode, Msg: c.redact(vastResponseMsg(raw))}
 		if strings.HasPrefix(path, "/api/v0/asks/") {
 			var reply CreateResponse
-			if json.Unmarshal(raw, &reply) == nil && (reply.NewContract != 0 || reply.Success) {
-				return nil, &AmbiguousCreateError{ReportedID: reply.NewContract, Msg: "inconsistent create response"}
+			if json.Unmarshal(raw, &reply) == nil {
+				if reply.NewContract != 0 || reply.Success {
+					return nil, &AmbiguousCreateError{ReportedID: reply.NewContract, Msg: "inconsistent create response"}
+				}
+				httpErr.Code = reply.Error
 			}
 		}
-		var info struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(raw, &info)
-		return nil, &HTTPError{Status: resp.StatusCode, Msg: msg, Code: info.Error}
+		return nil, httpErr
 	}
 	return raw, nil
 }

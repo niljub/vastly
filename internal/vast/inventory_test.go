@@ -20,6 +20,8 @@ func TestInvalidInventoryCannotProveAbsence(t *testing.T) {
 		{"string id", `{"instances":[{"id":"55","actual_status":"running"}]}`},
 		{"missing status", `{"instances":[{"id":55}]}`},
 		{"blank status", `{"instances":[{"id":55,"actual_status":"   "}]}`},
+		{"null status without id", `{"instances":[{"actual_status":null}]}`},
+		{"duplicate null status", `{"instances":[{"id":55,"actual_status":null},{"id":55,"actual_status":null}]}`},
 		{"duplicate id", `{"instances":[` + item + "," + item + `]}`},
 		{"duplicate conflicting status", `{"instances":[` + item + `,{"id":55,"actual_status":"destroyed"}]}`},
 		{"empty with error", `{"error":"inventory unavailable","instances":[]}`},
