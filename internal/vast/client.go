@@ -264,11 +264,11 @@ func decodeInstances(raw []byte, detail bool) ([]Instance, error) {
 			if string(val) != "true" {
 				return nil, ErrInventory
 			}
-		case "next", "next_page", "next_cursor", "pagination", "continuation_token":
+		case "next", "next_page", "next_cursor", "next_token", "pagination", "continuation_token":
 			if string(val) != "null" && string(val) != `""` {
 				return nil, ErrInventory
 			}
-		case "total", "total_count":
+		case "total", "total_count", "total_instances":
 			var count int
 			if json.Unmarshal(val, &count) != nil || count != len(rows) {
 				return nil, ErrInventory
@@ -359,7 +359,7 @@ func IsGone(err error) bool {
 // HTTPError is a Vast API failure. The message includes status and response
 // text, never the API key.
 type HTTPError struct {
-	Code   string
+	Code   string // Provider error code. A create reply must also be well formed.
 	Status int
 	Msg    string
 }
@@ -392,10 +392,23 @@ func IsAuthError(err error) bool {
 }
 
 // A rate limit refuses this request but must never trigger an immediate retry.
-// Contradictory success evidence is classified as ambiguous by do.
+// Contradictory success evidence is classified as ambiguous by do. Other
+// refusals need a documented status and a provider error code.
 func IsCreateRefused(err error) bool {
+	if IsAuthError(err) || IsCreateRetryable(err) {
+		return true
+	}
 	var httpErr *HTTPError
-	return IsAuthError(err) || IsCreateRetryable(err) || (errors.As(err, &httpErr) && httpErr.Status == http.StatusTooManyRequests)
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	switch httpErr.Status {
+	case http.StatusTooManyRequests:
+		return true
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusGone:
+		return httpErr.Code != ""
+	}
+	return false
 }
 
 // IsCreateRetryable reports a definitive offer-specific refusal. Ambiguous
@@ -408,7 +421,8 @@ func IsCreateRetryable(err error) bool {
 	if errors.As(err, &httpErr) {
 		switch httpErr.Status {
 		case http.StatusNotFound, http.StatusGone:
-			return httpErr.Code == "no_such_ask"
+			// The documented 404 has code invalid_args and names no_such_ask only in msg.
+			return httpErr.Code == "no_such_ask" || (httpErr.Code != "" && strings.Contains(httpErr.Msg, "no_such_ask"))
 		case http.StatusBadRequest:
 			msg := strings.ToLower(httpErr.Msg)
 			return strings.Contains(msg, "offer") && (strings.Contains(msg, "unavailable") || strings.Contains(msg, "no longer available") || strings.Contains(msg, "already rented") || strings.Contains(msg, "not found"))
@@ -574,7 +588,11 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 		msg := c.redact(vastResponseMsg(raw))
 		if strings.HasPrefix(path, "/api/v0/asks/") {
 			var reply CreateResponse
-			if json.Unmarshal(raw, &reply) == nil && (reply.NewContract != 0 || reply.Success) {
+			if json.Unmarshal(raw, &reply) != nil {
+				// No code: an unreadable reply never proves a refusal.
+				return nil, &HTTPError{Status: resp.StatusCode, Msg: msg}
+			}
+			if reply.NewContract != 0 || reply.Success {
 				return nil, &AmbiguousCreateError{ReportedID: reply.NewContract, Msg: "inconsistent create response"}
 			}
 		}

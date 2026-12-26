@@ -309,10 +309,16 @@ func (rt *Runtime) downTargets(all bool, wantID int64, st *State) error {
 		if err != nil {
 			return err
 		}
-		if row == nil {
+		switch {
+		case row != nil:
+			recordedID = row.ID
+		case st.InstanceID != 0 && (st.Ready || st.Deleting):
+			// destroyRecorded still requires a detail 404 and repeated absence.
+			recordedID = st.InstanceID
+			targets[recordedID] = st.Label
+		default:
 			return errors.New("recorded lease invisible; reconcile it with vastly down first")
 		}
-		recordedID = row.ID
 	}
 	ids := make([]int64, 0, len(targets))
 	for id := range targets {
