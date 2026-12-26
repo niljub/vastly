@@ -887,7 +887,7 @@ func TestCreate429DoesNotRetry(t *testing.T) {
 }
 
 func p0Offer(id int64, price float64) vast.Offer {
-	return vast.Offer{ID: id, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: price, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900, MachineID: id * 10, HostID: id * 100}
+	return vast.Offer{ID: id, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: price, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.9, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900, MachineID: id * 10, HostID: id * 100}
 }
 
 func p0Mux(t *testing.T, offers []vast.Offer) *http.ServeMux {

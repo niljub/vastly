@@ -56,7 +56,8 @@ Check `./vastly status` and confirm teardown in the Vast console if uncertain.
   KV cache and runtime headroom must fit on one GPU, using 90% of device memory
   for vLLM. `--disk` must cover the weights plus 20 GB for llama.cpp or 40 GB
   for vLLM, with a 32 GB minimum. Use `--context` to adjust the context length.
-- Default filters require verified amd64 hosts with reliability ≥ 0.98, CUDA ≥ 12,
+- Default filters require verified amd64 hosts with reliability ≥ 0.98, CUDA ≥ 12.9
+  for vLLM or ≥ 12.8 for llama.cpp (required by the pinned images),
   GPU bandwidth ≥ 400 GB/s, compute capability ≥ 7.0 (7.5 for vLLM) and advertised
   download ≥ 200 Mb/s. CMP cards are excluded. `--datacenter-only` selects DC hosts.
   See `vastly up --help` for overrides.

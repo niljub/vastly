@@ -22,6 +22,9 @@ for image in "${images[@]}"; do
     echo "::warning::$tag now resolves to $current; pinned $digest still exists (linux/amd64 $child)"
   fi
   env=$(docker buildx imagetools inspect "$repo@$child" --format '{{json .Image}}' | jq -r '.config.Env[]? | select(test("^(CUDA_VERSION|NVIDIA_REQUIRE_CUDA)="))' | cut -c1-120 | paste -sd' ')
+  # The host filter must require at least what the image itself requires.
+  cuda=$(grep -oE 'cuda>=[0-9.]+' <<< "$env" | head -1 | cut -d'=' -f2)
+  grep -qE "^[[:space:]]+return ${cuda//./\\.}$" "$root/internal/backend/backend.go"
   echo "::notice::$tag environment: ${env:-none declared}"
   rm -f "$raw"
 done

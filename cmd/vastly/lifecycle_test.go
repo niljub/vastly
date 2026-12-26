@@ -128,7 +128,7 @@ func interruptSSH(t *testing.T, binary, stage string) {
 		case "/api/v0/bundles/":
 			_ = enc.Encode(vast.SearchResponse{Offers: []vast.Offer{{
 				ID: 7, MachineID: 10, HostID: 11, GPURAM: 49152, GPUTotalRAM: 49152, GPUName: "L40S", NumGPUs: 1,
-				ComputeCap: 890, CUDAMaxGood: 12.4, GPUMemBW: 864, Rentable: true, DiskSpace: 200,
+				ComputeCap: 890, CUDAMaxGood: 12.9, GPUMemBW: 864, Rentable: true, DiskSpace: 200,
 				CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 800, DPHTotal: 0.42,
 			}}})
 		case "/api/v0/ssh/":

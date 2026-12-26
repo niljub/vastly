@@ -14,6 +14,7 @@ import (
 
 	"github.com/niljub/vastly/internal/catalog"
 	"github.com/niljub/vastly/internal/vast"
+	"github.com/spf13/cobra"
 )
 
 const testRevision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -91,8 +92,8 @@ func TestPriceDryRunWithMocks(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(vast.SearchResponse{Offers: []vast.Offer{
-			{ID: 1, GPUName: "L40S", GPURAM: 49152, GPUTotalRAM: 49152, GPUMemBW: 864, NumGPUs: 1, DPHTotal: 0.55, DLPerf: 35, DiskSpace: 200, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 800, Rentable: true},
-			{ID: 2, GPUName: "A100", GPURAM: 81920, GPUTotalRAM: 81920, GPUMemBW: 1555, NumGPUs: 1, DPHTotal: 0.95, DLPerf: 80, DiskSpace: 200, CUDAMaxGood: 12.4, ComputeCap: 800, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 1500, Rentable: true},
+			{ID: 1, GPUName: "L40S", GPURAM: 49152, GPUTotalRAM: 49152, GPUMemBW: 864, NumGPUs: 1, DPHTotal: 0.55, DLPerf: 35, DiskSpace: 200, CUDAMaxGood: 12.9, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 800, Rentable: true},
+			{ID: 2, GPUName: "A100", GPURAM: 81920, GPUTotalRAM: 81920, GPUMemBW: 1555, NumGPUs: 1, DPHTotal: 0.95, DLPerf: 80, DiskSpace: 200, CUDAMaxGood: 12.9, ComputeCap: 800, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 1500, Rentable: true},
 		}})
 	})
 	srv := httptest.NewServer(mux)
@@ -176,7 +177,7 @@ func TestModelsAddSafetensorsMockHF(t *testing.T) {
 		}
 		_ = json.NewEncoder(w).Encode(vast.SearchResponse{Offers: []vast.Offer{{
 			ID: 8, MachineID: 3, HostID: 7, GPUName: "demo GPU", GPURAM: ram, GPUTotalRAM: 2 * ram, NumGPUs: 2, GPUMemBW: 900, DPHTotal: .40,
-			ComputeCap: 890, CUDAMaxGood: 12.1, DiskSpace: 200, CPUArch: "amd64", Verification: "verified", Reliability2: .99, InetDown: 1000, Rentable: true,
+			ComputeCap: 890, CUDAMaxGood: 12.9, DiskSpace: 200, CPUArch: "amd64", Verification: "verified", Reliability2: .99, InetDown: 1000, Rentable: true,
 		}}})
 	})
 	mux.HandleFunc("/api/models/Qwen/Demo", func(w http.ResponseWriter, r *http.Request) {
@@ -332,5 +333,25 @@ func TestInvalidRentalInputsStopBeforeRequests(t *testing.T) {
 	}
 	if requests.Load() != 0 {
 		t.Fatalf("invalid input made %d requests", requests.Load())
+	}
+}
+
+func TestMinCUDADefaultsToImageRequirement(t *testing.T) {
+	for _, tc := range []struct {
+		backend string
+		args    []string
+		want    float64
+	}{
+		{"vllm", nil, 12.9}, {"llamacpp", nil, 12.8}, {"vllm", []string{"--min-cuda=12.2"}, 12.2},
+	} {
+		var f offerFlags
+		cmd := &cobra.Command{}
+		addOfferFlags(cmd, &f)
+		if err := cmd.ParseFlags(tc.args); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.filter(tc.backend, 1).MinCUDA; got != tc.want {
+			t.Errorf("%s %v: CUDA %v, want %v", tc.backend, tc.args, got, tc.want)
+		}
 	}
 }

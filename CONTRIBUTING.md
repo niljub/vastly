@@ -63,9 +63,9 @@ and checks a local versioned installation through a disposable file proxy.
 The fixture does not establish that the public tag exists.
 
 Runtime images are pinned by digest in `internal/backend/backend.go`. To update
-one, confirm that the upstream build supports every shipped architecture and a
-CUDA version the default host filter allows, then replace the tag and digest
-together. `.github/scripts/check-images.sh` verifies both against the registry.
+one, confirm that the upstream build supports every shipped architecture, then
+replace the tag, digest and `MinCUDA` together. `.github/scripts/check-images.sh`
+verifies all three against the registry.
 
 Before tagging, verify that the reviewed commit is on main. Reconcile open
 release blockers, refresh third-party notices, and verify the runtime image

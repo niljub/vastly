@@ -142,8 +142,8 @@ func TestUpRetriesNextOfferOnCreate400(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v0/bundles/", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(vast.SearchResponse{Offers: []vast.Offer{
-			{ID: 7, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: 0.42, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900, MachineID: 70, HostID: 700},
-			{ID: 9, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: 0.50, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900, MachineID: 90, HostID: 900},
+			{ID: 7, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: 0.42, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.9, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900, MachineID: 70, HostID: 700},
+			{ID: 9, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: 0.50, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.9, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900, MachineID: 90, HostID: 900},
 		}})
 	})
 	mux.HandleFunc("/api/v0/ssh/", func(w http.ResponseWriter, r *http.Request) {
@@ -232,7 +232,7 @@ func TestUpDoesNotRetryCreateAuthError(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v0/bundles/", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(vast.SearchResponse{Offers: []vast.Offer{
-			{ID: 7, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: 0.42, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900},
+			{ID: 7, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: 0.42, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.9, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900},
 		}})
 	})
 	mux.HandleFunc("/api/v0/ssh/", func(w http.ResponseWriter, r *http.Request) {
@@ -337,8 +337,8 @@ func mockVast(t *testing.T, opt mockOpts) *httptest.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v0/bundles/", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(vast.SearchResponse{Offers: []vast.Offer{
-			{ID: 7, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: 0.42, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.4, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900},
-			{ID: 8, GPUName: "RTX 3090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 936, NumGPUs: 1, DPHTotal: 1.80, DLPerf: 30, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.2, ComputeCap: 860, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 700},
+			{ID: 7, GPUName: "RTX 4090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 1008, NumGPUs: 1, DPHTotal: 0.42, DLPerf: 40, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.9, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900},
+			{ID: 8, GPUName: "RTX 3090", GPURAM: 24576, GPUTotalRAM: 24576, GPUMemBW: 936, NumGPUs: 1, DPHTotal: 1.80, DLPerf: 30, DiskSpace: 200, Rentable: true, CUDAMaxGood: 12.9, ComputeCap: 860, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 700},
 		}})
 	})
 	mux.HandleFunc("/api/v0/ssh/", func(w http.ResponseWriter, r *http.Request) {

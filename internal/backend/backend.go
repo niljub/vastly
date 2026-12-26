@@ -45,13 +45,22 @@ func Select(hasGGUF, hasSafetensors bool, override string) (string, error) {
 }
 
 // Runtime images are pinned to an index digest. The tag only documents the
-// build. Both use CUDA 12, matching the default host filter. The llama.cpp
+// build. Update MinCUDA with them. The llama.cpp
 // build must support qwen4exp, the architecture of a shipped model.
 // .github/scripts/check-images.sh verifies these against their registries.
 const (
 	vllmImage  = "vllm/vllm-openai:v0.28.0-cu129@sha256:ac259a0111c6cf462a72e449962b84f7a624b5cbec24bd7d9ec3b67d40ffd1bf"
 	llamaImage = "ghcr.io/ggml-org/llama.cpp:server-cuda12-b13709@sha256:c2a5213104868a3620e65d19d7610433783f59bdd08595425d9b7b3f47acf631"
 )
+
+// MinCUDA is the version the pinned image declares in NVIDIA_REQUIRE_CUDA. An
+// older host can be rented and billed but may refuse to start the container.
+func MinCUDA(backend string) float64 {
+	if backend == VLLM {
+		return 12.9
+	}
+	return 12.8
+}
 
 func Image(backend string) string {
 	if backend == VLLM {
