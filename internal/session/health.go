@@ -137,18 +137,24 @@ func ConfirmReadyContext(ctx context.Context, baseURL, apiKey, model string) err
 		"messages":   []map[string]string{{"role": "user", "content": "Reply with the word pong."}},
 		"max_tokens": 64,
 	}
-	body, err := endpointRequest(ctx, baseURL, apiKey, "/chat/completions", payload, 90*time.Second)
-	if err != nil {
-		return fmt.Errorf("completion: %w", err)
+	for _, budget := range []int{64, 512} {
+		payload["max_tokens"] = budget
+		body, err := endpointRequest(ctx, baseURL, apiKey, "/chat/completions", payload, 90*time.Second)
+		if err != nil {
+			return fmt.Errorf("completion: %w", err)
+		}
+		msg, err := decodeAssistant(body, model)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(msg.Content) != "" {
+			return ctx.Err()
+		}
+		if strings.TrimSpace(msg.Reasoning+msg.ReasoningContent) == "" {
+			break
+		}
 	}
-	msg, err := decodeAssistant(body, model)
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(msg.Content) == "" {
-		return fmt.Errorf("completion returned no assistant text")
-	}
-	return ctx.Err()
+	return fmt.Errorf("completion returned no assistant text")
 }
 
 type toolProbe struct {

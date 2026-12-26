@@ -188,3 +188,7 @@ TestRecoveryContract in internal/vast/recovery_contract_test.go failed on the ba
 - TestRecoveryAfterOwnerExit covers a formerly ready, known contract, a recycled Linux PID with a different start tick, a transient initial inventory 502, a detail 404 and repeated complete inventories. Legacy PID-only records retain their conservative guard. Label-only records still block replacement.
 - The CLI suite exercises accepted-409 and partial-pages as well as both conflicting-ID envelopes, a silent handshake and a stalled session open. VASTLY_TEST_PACKAGED_CLI selects the archive binary for the same fixtures.
 - Unix handles SIGHUP through the existing cancellation owner. Direct SIGHUP process testing remains open.
+
+## Readiness and packaged evidence
+
+At the recovery checkpoint all six lifecycle cases passed against the Linux amd64 binary extracted from a GoReleaser snapshot. This included accepted-409, partial-pages, conflict-200, conflict-409 and both positive SSH interruption controls. TestReasoningWarmupNeedsFinalAnswer failed with a 64-token-only probe. The probe now makes one bounded retry for a reasoning-only response and still requires final assistant text. Full race, vet and build checks passed. The redirect predicate flagged by QF1001 was simplified; hosted CI remains the lint gate.

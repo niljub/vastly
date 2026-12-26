@@ -47,9 +47,9 @@ func PublicSnapshot(ctx context.Context, repo, revision string) (*Snapshot, erro
 	// from Hugging Face, but never downgrade transport or leave a local mirror.
 	c.HTTPClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		origin := via[0].URL
-		if len(via) > 8 || req.URL.User != nil || req.URL.Scheme != origin.Scheme ||
-			(req.URL.Host != origin.Host && !(origin.Host == "huggingface.co" && origin.Scheme == "https" &&
-				(strings.HasSuffix(req.URL.Hostname(), ".huggingface.co") || strings.HasSuffix(req.URL.Hostname(), ".hf.co")))) {
+		sameHost := req.URL.Host == origin.Host
+		publicMirror := origin.Host == "huggingface.co" && origin.Scheme == "https" && (strings.HasSuffix(req.URL.Hostname(), ".huggingface.co") || strings.HasSuffix(req.URL.Hostname(), ".hf.co"))
+		if len(via) > 8 || req.URL.User != nil || req.URL.Scheme != origin.Scheme || (!sameHost && !publicMirror) {
 			return fmt.Errorf("unexpected model artifact redirect")
 		}
 		return nil
