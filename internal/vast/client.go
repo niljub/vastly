@@ -242,12 +242,45 @@ func decodeInstances(raw []byte, detail bool) ([]Instance, error) {
 	if detail && data[0] == '{' {
 		data = append(append([]byte{'['}, data...), ']')
 	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, ErrInventory
+	}
+	var rows []map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rows); err != nil {
+		return nil, ErrInventory
+	}
+	for key, val := range fields {
+		switch key {
+		case "partial", "has_more", "truncated", "incomplete":
+			if string(val) != "false" {
+				return nil, ErrInventory
+			}
+		case "complete", "is_complete":
+			if string(val) != "true" {
+				return nil, ErrInventory
+			}
+		case "next", "next_page", "next_cursor", "pagination", "continuation_token":
+			if string(val) != "null" && string(val) != `""` {
+				return nil, ErrInventory
+			}
+		case "total", "total_count":
+			var count int
+			if json.Unmarshal(val, &count) != nil || count != len(rows) {
+				return nil, ErrInventory
+			}
+		}
+	}
 	var list []Instance
 	if json.Unmarshal(data, &list) != nil || list == nil || (detail && len(list) != 1) {
 		return nil, fmt.Errorf("%w: missing or ambiguous list", ErrInventory)
 	}
 	seen := make(map[int64]bool, len(list))
-	for _, inst := range list {
+	for index := range list {
+		if string(rows[index]["actual_status"]) == "null" {
+			list[index].ActualStatus = "provisioning"
+		}
+		inst := list[index]
 		if inst.ID <= 0 || seen[inst.ID] || strings.TrimSpace(inst.ActualStatus) == "" {
 			return nil, fmt.Errorf("%w: missing status, invalid or duplicate id %d", ErrInventory, inst.ID)
 		}
@@ -322,6 +355,7 @@ func IsGone(err error) bool {
 // HTTPError is a Vast API failure. The message includes status and response
 // text, never the API key.
 type HTTPError struct {
+	Code   string
 	Status int
 	Msg    string
 }
@@ -369,7 +403,9 @@ func IsCreateRetryable(err error) bool {
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) {
 		switch httpErr.Status {
-		case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusGone:
+		case http.StatusNotFound, http.StatusGone:
+			return httpErr.Code == "no_such_ask"
+		case http.StatusBadRequest:
 			msg := strings.ToLower(httpErr.Msg)
 			return strings.Contains(msg, "offer") && (strings.Contains(msg, "unavailable") || strings.Contains(msg, "no longer available") || strings.Contains(msg, "already rented") || strings.Contains(msg, "not found"))
 		}
@@ -538,7 +574,11 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 				return nil, &AmbiguousCreateError{Msg: "inconsistent create response"}
 			}
 		}
-		return nil, &HTTPError{Status: resp.StatusCode, Msg: msg}
+		var info struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &info)
+		return nil, &HTTPError{Status: resp.StatusCode, Msg: msg, Code: info.Error}
 	}
 	return raw, nil
 }

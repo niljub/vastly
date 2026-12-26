@@ -168,3 +168,7 @@ Baseline status — partial. Regression fixture — undefined.
 - [ ] Complete CLI replay and full race, vet, lint and build suite on final head.
 - [ ] Green CI including native Windows and macOS and archive reproducibility under different permissions.
 - [ ] Independent review after automated gates pass. Public tagged install, actual GPU behavior and provider billing remain separately unverified.
+
+## First recovery batch
+
+TestRecoveryContract in internal/vast/recovery_contract_test.go failed on the baseline and passed after correcting ambiguous 409 handling, explicit 404/410 no_such_ask, six incomplete inventory envelopes and explicit null provisioning. The full race suite, vet and build passed. The packaged three-regression replay and ID conflict gate remain open.
