@@ -185,6 +185,9 @@ func (c *Client) CreateInstance(offerID int64, req CreateRequest) (int64, error)
 		return 0, err
 	}
 	if !resp.Success || resp.Error != "" {
+		if resp.NewContract > 0 {
+			return 0, &AmbiguousCreateError{ReportedID: resp.NewContract, Msg: "conflicting contract ID on rejected create"}
+		}
 		msg := resp.Msg
 		if msg == "" {
 			msg = resp.Error
@@ -210,7 +213,8 @@ func (c *Client) CreateInstance(offerID int64, req CreateRequest) (int64, error)
 // AmbiguousCreateError means the provider accepted create without a contract ID.
 // The rental may already exist and must be reconciled by label.
 type AmbiguousCreateError struct {
-	Msg string
+	ReportedID int64
+	Msg        string
 }
 
 func (e *AmbiguousCreateError) Error() string {
@@ -242,21 +246,49 @@ func decodeInstances(raw []byte, detail bool) ([]Instance, error) {
 	if detail && data[0] == '{' {
 		data = append(append([]byte{'['}, data...), ']')
 	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, ErrInventory
+	}
+	var rows []map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rows); err != nil {
+		return nil, ErrInventory
+	}
+	for key, val := range fields {
+		switch key {
+		case "partial", "has_more", "truncated", "incomplete":
+			if string(val) != "false" {
+				return nil, ErrInventory
+			}
+		case "complete", "is_complete":
+			if string(val) != "true" {
+				return nil, ErrInventory
+			}
+		case "next", "next_page", "next_cursor", "pagination", "continuation_token":
+			if string(val) != "null" && string(val) != `""` {
+				return nil, ErrInventory
+			}
+		case "total", "total_count":
+			var count int
+			if json.Unmarshal(val, &count) != nil || count != len(rows) {
+				return nil, ErrInventory
+			}
+		}
+	}
 	var list []Instance
 	if json.Unmarshal(data, &list) != nil || list == nil || (detail && len(list) != 1) {
 		return nil, fmt.Errorf("%w: missing or ambiguous list", ErrInventory)
 	}
 	seen := make(map[int64]bool, len(list))
-	for i, inst := range list {
-		if inst.ID <= 0 || seen[inst.ID] {
-			return nil, fmt.Errorf("%w: invalid or duplicate id %d", ErrInventory, inst.ID)
+	for index := range list {
+		if string(rows[index]["actual_status"]) == "null" {
+			list[index].ActualStatus = "provisioning"
+		}
+		inst := list[index]
+		if inst.ID <= 0 || seen[inst.ID] || strings.TrimSpace(inst.ActualStatus) == "" {
+			return nil, fmt.Errorf("%w: missing status, invalid or duplicate id %d", ErrInventory, inst.ID)
 		}
 		seen[inst.ID] = true
-		// Vast reports null until provisioning completes. The contract is
-		// already billable, so its row must remain visible to cleanup.
-		if strings.TrimSpace(inst.ActualStatus) == "" {
-			list[i].ActualStatus = "provisioning"
-		}
 	}
 	return list, nil
 }
@@ -327,9 +359,9 @@ func IsGone(err error) bool {
 // HTTPError is a Vast API failure. The message includes status and response
 // text, never the API key.
 type HTTPError struct {
+	Code   string // Vast error code, set only for a well-formed create refusal
 	Status int
 	Msg    string
-	Code   string // Vast error code, set only for a well-formed create refusal
 }
 
 func (e *HTTPError) Error() string {
@@ -387,11 +419,11 @@ func IsCreateRetryable(err error) bool {
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) {
 		switch httpErr.Status {
-		case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusGone:
+		case http.StatusNotFound, http.StatusGone:
+			// The documented 404 has code invalid_args and names no_such_ask in its message.
+			return httpErr.Code == "no_such_ask" || (httpErr.Code != "" && strings.Contains(httpErr.Msg, "no_such_ask"))
+		case http.StatusBadRequest:
 			msg := strings.ToLower(httpErr.Msg)
-			if httpErr.Code == "no_such_ask" || (httpErr.Code != "" && strings.Contains(msg, "no_such_ask")) {
-				return true
-			}
 			return strings.Contains(msg, "offer") && (strings.Contains(msg, "unavailable") || strings.Contains(msg, "no longer available") || strings.Contains(msg, "already rented") || strings.Contains(msg, "not found"))
 		}
 	}
@@ -557,7 +589,7 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 			var reply CreateResponse
 			if json.Unmarshal(raw, &reply) == nil {
 				if reply.NewContract != 0 || reply.Success {
-					return nil, &AmbiguousCreateError{Msg: "inconsistent create response"}
+					return nil, &AmbiguousCreateError{ReportedID: reply.NewContract, Msg: "inconsistent create response"}
 				}
 				httpErr.Code = reply.Error
 			}

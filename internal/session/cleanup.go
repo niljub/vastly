@@ -122,16 +122,29 @@ func verifyAbsent(ctx context.Context, c *vast.Client, t target) error {
 	}
 }
 
+func initialInventory(ctx context.Context, c *vast.Client) ([]vast.Instance, error) {
+	for attempt := 0; ; attempt++ {
+		list, err := c.ListInstances()
+		var apiErr *vast.HTTPError
+		if attempt == 2 || !errors.As(err, &apiErr) || apiErr.Status < 500 {
+			return list, err
+		}
+		if err := wait(ctx, time.Duration(attempt+1)*100*time.Millisecond); err != nil {
+			return nil, err
+		}
+	}
+}
+
 // Cleanup has its own bounded budget, including inventory, DELETE and
 // verification, even when startup was cancelled. Persist before every DELETE.
 // An instance can vanish through the watchdog, the console or its host. With a
-// known ID, a detail 404 and verifyAbsent prove that. Without one, or before
-// the API has ever shown it, absence proves nothing.
-func (rt *Runtime) remove(t target, unseen bool, secret string, persist func(target) error) error {
+// known ID, a detail 404 and verifyAbsent prove that. Without one, before
+// the API has shown it, or if a contradictory reply named it, absence proves nothing.
+func (rt *Runtime) remove(t target, unconfirmed bool, secret string, persist func(target) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), verifyGoneWait)
 	defer cancel()
 	c := rt.Vast.WithContext(ctx, secret)
-	list, err := c.ListInstances()
+	list, err := initialInventory(ctx, c)
 	if err != nil {
 		return err
 	}
@@ -140,7 +153,7 @@ func (rt *Runtime) remove(t target, unseen bool, secret string, persist func(tar
 		return err
 	}
 	if row == nil {
-		if unseen || t.ID == 0 {
+		if unconfirmed || t.ID == 0 {
 			return fmt.Errorf("recorded lease %q (id %d) is not visible", t.Label, t.ID)
 		}
 		if _, err := c.GetInstance(t.ID); !vast.IsGone(err) {
@@ -161,7 +174,9 @@ func (rt *Runtime) remove(t target, unseen bool, secret string, persist func(tar
 }
 
 func (rt *Runtime) destroyRecorded(st *State) error {
-	err := rt.remove(target{ID: st.InstanceID, Label: st.Label}, st.unseen, st.APIKey, func(t target) error {
+	err := rt.remove(target{ID: st.InstanceID, Label: st.Label}, st.unseen || st.Ambiguous, st.APIKey, func(t target) error {
+		// The listed row matched, so its identity is confirmed.
+		st.unseen, st.Ambiguous = false, false
 		st.InstanceID = t.ID
 		st.Deleting = true
 		st.Ready = false

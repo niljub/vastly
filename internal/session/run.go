@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -411,6 +412,13 @@ func (rt *Runtime) upOnce(ctx context.Context, opt UpOptions, lease *activeLease
 	lease.record = st
 	id, err := rt.Vast.CreateInstance(offer.ID, req)
 	if err != nil {
+		var ambiguous *vast.AmbiguousCreateError
+		if errors.As(err, &ambiguous) && ambiguous.ReportedID > 0 {
+			st.InstanceID, st.Ambiguous = ambiguous.ReportedID, true
+			if persistErr := Save(st); persistErr != nil {
+				return errors.Join(err, persistErr)
+			}
+		}
 		if vast.IsCreateRefused(err) {
 			// Definitive refusal: no accepted request to reconcile.
 			if clearErr := Clear(); clearErr != nil {
@@ -540,7 +548,17 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 		case <-tunnel.Done():
 			return errors.New("SSH tunnel lost; stopping rental")
 		case <-t.C:
-			if _, err := sshx.RunContext(lifetime, client, "touch /tmp/vastly-heartbeat", 5*time.Second); err != nil {
+			if err := checkRunningWithRetry(lifetime, func() error {
+				_, err := sshx.RunContext(lifetime, client, "touch /tmp/vastly-heartbeat", 5*time.Second)
+				return err
+			}, func(error) bool {
+				select {
+				case <-tunnel.Done():
+					return false
+				default:
+					return true
+				}
+			}); err != nil {
 				return fmt.Errorf("heartbeat failed: %w", err)
 			}
 			// Startup may have expired. Use the foreground lifetime to recheck
@@ -548,7 +566,7 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 			checkCtx, cancel := context.WithTimeout(lifetime, 10*time.Second)
 			active := *rt
 			active.Vast = rt.Vast.WithContext(checkCtx)
-			_, err := active.checkTerms(st)
+			err := checkRunningWithRetry(checkCtx, func() error { _, err := active.checkTerms(st); return err }, transientTerms)
 			cancel()
 			if err != nil {
 				return fmt.Errorf("cannot verify running rental: %w", err)
@@ -557,6 +575,22 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 	}
 }
 
+// Retry once while the lease is live. Ownership and price errors are definitive.
+func checkRunningWithRetry(ctx context.Context, check func() error, retry func(error) bool) error {
+	err := check()
+	if err == nil || !retry(err) {
+		return err
+	}
+	if err := wait(ctx, 250*time.Millisecond); err != nil {
+		return err
+	}
+	return check()
+}
+func transientTerms(err error) bool {
+	var api *vast.HTTPError
+	var network net.Error
+	return (errors.As(err, &api) && api.Status >= 500) || errors.As(err, &network)
+}
 func servedName(m catalog.Model) string {
 	if m.Backend == backend.VLLM {
 		return m.Repo
@@ -940,7 +974,16 @@ func upProcessAlive() bool {
 	if err != nil {
 		return false
 	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	fields := strings.Fields(string(b))
+	if len(fields) == 0 {
+		return false
+	}
+	pid, _ := strconv.Atoi(fields[0])
+	if len(fields) == 2 {
+		if current := processIdentity(pid); current != "" && current != fields[1] {
+			return false
+		}
+	}
 	if pid <= 0 {
 		return false
 	}

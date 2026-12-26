@@ -163,3 +163,25 @@ func TestCompletionHonorsCancellation(t *testing.T) {
 		t.Fatalf("want canceled completion, got %v", err)
 	}
 }
+
+func TestReasoningWarmupNeedsFinalAnswer(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = io.WriteString(w, `{"data":[{"id":"m"}]}`)
+			return
+		}
+		var req struct {
+			Budget int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Budget < 512 {
+			_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"length","message":{"reasoning_content":"thinking","content":""}}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"pong"}}]}`)
+	}))
+	defer srv.Close()
+	if err := ConfirmReady(srv.URL, "synthetic", "m"); err != nil {
+		t.Fatal(err)
+	}
+}

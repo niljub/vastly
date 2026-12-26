@@ -145,7 +145,11 @@ func WritePID() error {
 	if err != nil {
 		return err
 	}
-	return atomicWrite(path, []byte(strconv.Itoa(os.Getpid())+"\n"))
+	record := strconv.Itoa(os.Getpid())
+	if token := processIdentity(os.Getpid()); token != "" {
+		record += " " + token
+	}
+	return atomicWrite(path, []byte(record+"\n"))
 }
 
 func ClearPID() error {

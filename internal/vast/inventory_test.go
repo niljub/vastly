@@ -18,7 +18,8 @@ func TestInvalidInventoryCannotProveAbsence(t *testing.T) {
 		{"zero id", `{"instances":[{"id":0,"actual_status":"destroyed"}]}`},
 		{"negative id", `{"instances":[{"id":-1,"actual_status":"destroyed"}]}`},
 		{"string id", `{"instances":[{"id":"55","actual_status":"running"}]}`},
-		{"numeric status", `{"instances":[{"id":55,"actual_status":1}]}`},
+		{"missing status", `{"instances":[{"id":55}]}`},
+		{"blank status", `{"instances":[{"id":55,"actual_status":"   "}]}`},
 		{"null status without id", `{"instances":[{"actual_status":null}]}`},
 		{"duplicate null status", `{"instances":[{"id":55,"actual_status":null},{"id":55,"actual_status":null}]}`},
 		{"duplicate id", `{"instances":[` + item + "," + item + `]}`},
@@ -38,30 +39,6 @@ func TestInvalidInventoryCannotProveAbsence(t *testing.T) {
 				t.Fatalf("expected unknown inventory, got %+v, %v", rows, err)
 			}
 		})
-	}
-}
-
-// Vast documents null as "Instance is being provisioned". A row without a
-// usable status is present and billable, so it must stay visible to cleanup.
-func TestInstanceWithoutStatusIsProvisioning(t *testing.T) {
-	for _, row := range []string{`{"id":55,"actual_status":null}`, `{"id":55}`, `{"id":55,"actual_status":"   "}`} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/api/v0/instances/" {
-				fmt.Fprintf(w, `{"instances":[%s]}`, row)
-				return
-			}
-			fmt.Fprintf(w, `{"instances":%s}`, row)
-		}))
-		defer srv.Close()
-		c := New(srv.URL, "fixture-key")
-		rows, err := c.ListInstances()
-		if err != nil || len(rows) != 1 || rows[0].ID != 55 || rows[0].ActualStatus != "provisioning" {
-			t.Fatalf("list %s: %+v, %v", row, rows, err)
-		}
-		inst, err := c.GetInstance(55)
-		if err != nil || inst.ID != 55 || inst.ActualStatus != "provisioning" {
-			t.Fatalf("detail %s: %+v, %v", row, inst, err)
-		}
 	}
 }
 

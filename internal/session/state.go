@@ -18,6 +18,7 @@ type State struct {
 	Owner      string  `json:"owner,omitempty"`
 	EnvPath    string  `json:"env_path,omitempty"`
 	Deleting   bool    `json:"deleting,omitempty"`
+	Ambiguous  bool    `json:"ambiguous,omitempty"` // ID from a contradictory create reply
 	Quote      float64 `json:"quote,omitempty"`
 	InstanceID int64   `json:"instance_id"`
 	Label      string  `json:"label"`
