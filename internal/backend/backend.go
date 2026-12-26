@@ -113,3 +113,9 @@ func WarnUnsupported(backend, architecture string) string {
 	}
 	return fmt.Sprintf("architecture %q may be unsupported by vLLM", architecture)
 }
+
+// Supports reports whether the selected backend supports this model family.
+func Supports(name, architecture string) bool {
+	arch := strings.ToLower(strings.TrimSpace(architecture))
+	return (name == LlamaCPP && llamaArch[arch]) || (name == VLLM && vllmArch[arch])
+}

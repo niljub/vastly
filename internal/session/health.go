@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,197 +11,214 @@ import (
 	"time"
 )
 
-func WaitModels(baseURL, apiKey string, deadline time.Time) error {
-	var last error
-	for time.Now().Before(deadline) {
-		if err := WaitModelsOnce(baseURL, apiKey); err == nil {
-			return nil
-		} else {
-			last = err
+// The endpoint is the loopback end of the forwarded port. A redirect is not
+// evidence of readiness and must never carry the session bearer token onward.
+func endpointRequest(ctx context.Context, baseURL, apiKey, path string, payload any, timeout time.Duration) ([]byte, error) {
+	if strings.TrimSpace(apiKey) == "" {
+		return nil, fmt.Errorf("missing endpoint key")
+	}
+	url := strings.TrimRight(baseURL, "/")
+	if !strings.HasSuffix(url, "/v1") {
+		url += "/v1"
+	}
+	method := http.MethodGet
+	var body io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
 		}
-		time.Sleep(3 * time.Second)
+		method, body = http.MethodPost, bytes.NewReader(b)
 	}
-	if last == nil {
-		last = fmt.Errorf("health timeout")
+	req, err := http.NewRequestWithContext(ctx, method, url+path, body)
+	if err != nil {
+		return nil, fmt.Errorf("invalid model endpoint: %w", err)
 	}
-	return last
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s HTTP %d", path, resp.StatusCode)
+	}
+	const limit = 2 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > limit {
+		return nil, fmt.Errorf("%s response too large", path)
+	}
+	return data, ctx.Err()
+}
+
+func WaitModelsOnceContext(ctx context.Context, baseURL, apiKey, model string) error {
+	body, err := endpointRequest(ctx, baseURL, apiKey, "/models", nil, 8*time.Second)
+	if err != nil {
+		return err
+	}
+	var models struct {
+		Data  []struct{ ID string } `json:"data"`
+		Error any                   `json:"error"`
+	}
+	if err := json.Unmarshal(body, &models); err != nil || models.Error != nil {
+		return fmt.Errorf("invalid /models response")
+	}
+	for _, m := range models.Data {
+		if strings.TrimSpace(m.ID) != "" && (model == "" || m.ID == model) {
+			return nil
+		}
+	}
+	return fmt.Errorf("/models did not advertise expected model %q", model)
 }
 
 func WaitModelsOnce(baseURL, apiKey string) error {
-	client := &http.Client{Timeout: 8 * time.Second}
-	url := strings.TrimRight(baseURL, "/")
-	if !strings.HasSuffix(url, "/v1") {
-		url += "/v1"
-	}
-	url += "/models"
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	_ = resp.Body.Close()
-	if resp.StatusCode == 200 && modelsReady(body) {
-		return nil
-	}
-	return fmt.Errorf("health HTTP %d", resp.StatusCode)
+	return WaitModelsOnceContext(context.Background(), baseURL, apiKey, "")
 }
 
-func modelsReady(body []byte) bool {
-	var wrap struct {
-		Data []json.RawMessage `json:"data"`
+type assistantMessage struct {
+	Role             string `json:"role"`
+	Content          string `json:"content"`
+	Reasoning        string `json:"reasoning"`
+	ReasoningContent string `json:"reasoning_content"`
+	ToolCalls        []struct {
+		ID       string `json:"id"`
+		Type     string `json:"type"`
+		Function struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function"`
+	} `json:"tool_calls"`
+}
+
+func decodeAssistant(body []byte, model string) (*assistantMessage, error) {
+	var response struct {
+		Model   string `json:"model"`
+		Error   any    `json:"error"`
+		Choices []struct {
+			Message *assistantMessage `json:"message"`
+		} `json:"choices"`
 	}
-	if err := json.Unmarshal(body, &wrap); err != nil {
-		return false
+	if err := json.Unmarshal(body, &response); err != nil || response.Error != nil ||
+		len(response.Choices) == 0 || response.Choices[0].Message == nil {
+		return nil, fmt.Errorf("invalid chat completion")
 	}
-	return len(wrap.Data) > 0
+	if model != "" && response.Model != "" && response.Model != model {
+		return nil, fmt.Errorf("completion returned a different model")
+	}
+	msg := response.Choices[0].Message
+	if msg.Role != "" && msg.Role != "assistant" {
+		return nil, fmt.Errorf("completion missing assistant reply")
+	}
+	return msg, nil
 }
 
 func ConfirmReady(baseURL, apiKey, model string) error {
-	if err := WaitModelsOnce(baseURL, apiKey); err != nil {
-		return err
-	}
-	return completionReady(baseURL, apiKey, model)
+	return ConfirmReadyContext(context.Background(), baseURL, apiKey, model)
 }
 
-func completionReady(baseURL, apiKey, model string) error {
-	url := strings.TrimRight(baseURL, "/")
-	if !strings.HasSuffix(url, "/v1") {
-		url += "/v1"
+func ConfirmReadyContext(ctx context.Context, baseURL, apiKey, model string) error {
+	if strings.TrimSpace(model) == "" {
+		return fmt.Errorf("missing model name")
+	}
+	if err := WaitModelsOnceContext(ctx, baseURL, apiKey, model); err != nil {
+		return err
 	}
 	payload := map[string]any{
-		"model": model,
-		"messages": []map[string]string{
-			{"role": "user", "content": "Reply with the word pong."},
-		},
-		"max_tokens": 8,
+		"model":      model,
+		"messages":   []map[string]string{{"role": "user", "content": "Reply with the word pong."}},
+		"max_tokens": 64,
 	}
-	b, _ := json.Marshal(payload)
-	req, err := http.NewRequest(http.MethodPost, url+"/chat/completions", bytes.NewReader(b))
-	if err != nil {
-		return err
+	for _, budget := range []int{64, 512} {
+		payload["max_tokens"] = budget
+		body, err := endpointRequest(ctx, baseURL, apiKey, "/chat/completions", payload, 90*time.Second)
+		if err != nil {
+			return fmt.Errorf("completion: %w", err)
+		}
+		msg, err := decodeAssistant(body, model)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(msg.Content) != "" {
+			return ctx.Err()
+		}
+		if strings.TrimSpace(msg.Reasoning+msg.ReasoningContent) == "" {
+			break
+		}
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 90 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("completion HTTP %d", resp.StatusCode)
-	}
-	var wrap struct {
-		Choices []json.RawMessage `json:"choices"`
-	}
-	if err := json.Unmarshal(body, &wrap); err != nil || len(wrap.Choices) == 0 {
-		return fmt.Errorf("completion returned no choices")
-	}
-	return nil
+	return fmt.Errorf("completion returned no assistant text")
 }
 
-func Warmup(baseURL, apiKey, model string) error {
-	url := strings.TrimRight(baseURL, "/")
-	if !strings.HasSuffix(url, "/v1") {
-		url += "/v1"
-	}
-	payload := map[string]any{
-		"model": model,
-		"messages": []map[string]string{
-			{"role": "user", "content": "Reply with the word pong."},
-		},
-		"max_tokens": 8,
-	}
-	b, _ := json.Marshal(payload)
-	req, err := http.NewRequest(http.MethodPost, url+"/chat/completions", bytes.NewReader(b))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 90 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("warmup HTTP %d", resp.StatusCode)
-	}
-	return nil
+type toolProbe struct {
+	name, argument, value, prompt, description, choice string
 }
 
-func ToolCallCheck(baseURL, apiKey, model string) error {
-	url := strings.TrimRight(baseURL, "/")
-	if !strings.HasSuffix(url, "/v1") {
-		url += "/v1"
-	}
+var pingProbe = toolProbe{
+	name: "ping", argument: "value", value: "hello", choice: "required",
+	prompt:      "Call the ping tool with value hello. Do not answer in text.",
+	description: "Return the given value",
+}
+var weatherProbe = toolProbe{
+	name: "get_weather", argument: "city", value: "Paris", choice: "auto",
+	prompt:      "What is the weather in Paris right now? Use the get_weather tool. Do not guess or answer in text.",
+	description: "Return the current weather for a city",
+}
+
+func (p toolProbe) request(ctx context.Context, baseURL, apiKey, model string) (*assistantMessage, error) {
 	payload := map[string]any{
-		"model": model,
-		"messages": []map[string]string{
-			{"role": "user", "content": "Call the ping tool with value hello. Do not answer in text."},
-		},
-		"tools": []map[string]any{
-			{
-				"type": "function",
-				"function": map[string]any{
-					"name":        "ping",
-					"description": "Return the given value",
-					"parameters": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"value": map[string]any{"type": "string"},
-						},
-						"required": []string{"value"},
-					},
+		"model":    model,
+		"messages": []map[string]string{{"role": "user", "content": p.prompt}},
+		"tools": []map[string]any{{
+			"type": "function",
+			"function": map[string]any{
+				"name": p.name, "description": p.description,
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{p.argument: map[string]string{"type": "string"}},
+					"required":   []string{p.argument},
 				},
 			},
-		},
-		"tool_choice": "required",
-		"max_tokens":  96,
+		}},
+		"tool_choice": p.choice,
+		"max_tokens":  128,
 	}
-	b, _ := json.Marshal(payload)
-	req, err := http.NewRequest(http.MethodPost, url+"/chat/completions", bytes.NewReader(b))
+	body, err := endpointRequest(ctx, baseURL, apiKey, "/chat/completions", payload, 40*time.Second)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 40 * time.Second}
-	resp, err := client.Do(req)
+	return decodeAssistant(body, model)
+}
+
+func (p toolProbe) valid(msg *assistantMessage) bool {
+	if len(msg.ToolCalls) != 1 {
+		return false
+	}
+	call := msg.ToolCalls[0]
+	if call.Type != "function" || strings.TrimSpace(call.ID) == "" || call.Function.Name != p.name {
+		return false
+	}
+	var args map[string]string
+	return json.Unmarshal([]byte(call.Function.Arguments), &args) == nil &&
+		strings.EqualFold(strings.TrimSpace(args[p.argument]), p.value)
+}
+
+func ToolCallCheckContext(ctx context.Context, baseURL, apiKey, model string) error {
+	msg, err := pingProbe.request(ctx, baseURL, apiKey, model)
 	if err != nil {
-		return err
+		return fmt.Errorf("tool-call check: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("tool-call check HTTP %d", resp.StatusCode)
+	if !pingProbe.valid(msg) {
+		return fmt.Errorf("tool-call check: expected a valid ping call")
 	}
-	var parsed struct {
-		Choices []struct {
-			Message struct {
-				Content          string `json:"content"`
-				Reasoning        string `json:"reasoning"`
-				ReasoningContent string `json:"reasoning_content"`
-				ToolCalls        []any  `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return fmt.Errorf("tool-call check decode: %w", err)
-	}
-	if len(parsed.Choices) == 0 {
-		return fmt.Errorf("tool-call check: empty response")
-	}
-	msg := parsed.Choices[0].Message
-	if len(msg.ToolCalls) > 0 {
-		return nil
-	}
-	return fmt.Errorf("tool-call check: model did not return a tool call")
+	return nil
 }
 
 const (
@@ -209,121 +227,50 @@ const (
 	ToolReplyPlain       = "plain"
 )
 
-// ClassifyToolReply distinguishes a real tool_calls entry from a call written
-// as text (XML/function_call tags) or a plain answer.
 func ClassifyToolReply(body []byte) string {
-	var parsed struct {
-		Choices []struct {
-			Message struct {
-				Content          string `json:"content"`
-				Reasoning        string `json:"reasoning"`
-				ReasoningContent string `json:"reasoning_content"`
-				ToolCalls        []any  `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil || len(parsed.Choices) == 0 {
+	msg, err := decodeAssistant(body, "")
+	if err != nil {
 		return ToolReplyPlain
 	}
-	msg := parsed.Choices[0].Message
-	if len(msg.ToolCalls) > 0 {
+	return classifyWeatherReply(msg)
+}
+
+func classifyWeatherReply(msg *assistantMessage) string {
+	if weatherProbe.valid(msg) {
 		return ToolReplyProper
 	}
 	text := strings.ToLower(msg.Content + "\n" + msg.Reasoning + "\n" + msg.ReasoningContent)
-	if strings.Contains(text, "<tool") || strings.Contains(text, "<function_call") || strings.Contains(text, "<tool_call") || strings.Contains(text, "```xml") {
+	if strings.Contains(text, "<tool") || strings.Contains(text, "<function_call") || strings.Contains(text, "```xml") {
 		return ToolReplyTextWrapped
 	}
 	return ToolReplyPlain
 }
 
-// AutoToolOK reports whether most auto-mode replies were proper tool_calls.
 func AutoToolOK(kinds []string) bool {
-	if len(kinds) == 0 {
-		return false
-	}
 	proper := 0
 	for _, k := range kinds {
 		if k == ToolReplyProper {
 			proper++
 		}
 	}
-	return proper*2 >= len(kinds)
+	return proper*2 > len(kinds)
 }
 
-func AutoToolProbe(baseURL, apiKey, model string, tries int) (string, error) {
+// A transport or protocol failure says nothing about a model's tool support.
+func AutoToolProbeContext(ctx context.Context, baseURL, apiKey, model string, tries int) (string, error) {
 	if tries <= 0 {
 		tries = 3
 	}
-	url := strings.TrimRight(baseURL, "/")
-	if !strings.HasSuffix(url, "/v1") {
-		url += "/v1"
-	}
-	payload := map[string]any{
-		"model": model,
-		"messages": []map[string]string{
-			{"role": "user", "content": "What is the weather in Paris right now? Use the get_weather tool. Do not guess or answer in text."},
-		},
-		"tools": []map[string]any{
-			{
-				"type": "function",
-				"function": map[string]any{
-					"name":        "get_weather",
-					"description": "Return the current weather for a city",
-					"parameters": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"city": map[string]any{"type": "string"},
-						},
-						"required": []string{"city"},
-					},
-				},
-			},
-		},
-		"tool_choice": "auto",
-		"max_tokens":  128,
-	}
-	b, _ := json.Marshal(payload)
-	client := &http.Client{Timeout: 40 * time.Second}
 	kinds := make([]string, 0, tries)
-	var last error
 	for i := 0; i < tries; i++ {
-		req, err := http.NewRequest(http.MethodPost, url+"/chat/completions", bytes.NewReader(b))
+		msg, err := weatherProbe.request(ctx, baseURL, apiKey, model)
 		if err != nil {
-			return "", err
+			return "unknown", err
 		}
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			last = err
-			kinds = append(kinds, ToolReplyPlain)
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-		_ = resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			last = fmt.Errorf("auto tool probe HTTP %d", resp.StatusCode)
-			kinds = append(kinds, ToolReplyPlain)
-			continue
-		}
-		kinds = append(kinds, ClassifyToolReply(body))
+		kinds = append(kinds, classifyWeatherReply(msg))
 	}
 	if AutoToolOK(kinds) {
-		return "ok", last
+		return "ok", nil
 	}
-	return "unreliable", last
-}
-
-func Probe(baseURL string) bool {
-	client := &http.Client{Timeout: 2 * time.Second}
-	url := strings.TrimRight(baseURL, "/")
-	if !strings.HasSuffix(url, "/v1") {
-		url += "/v1"
-	}
-	resp, err := client.Get(url + "/models")
-	if err != nil {
-		return false
-	}
-	_ = resp.Body.Close()
-	return resp.StatusCode == 200 || resp.StatusCode == 401
+	return "unreliable", nil
 }

@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
+	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,28 +28,22 @@ import (
 	"github.com/niljub/vastly/internal/sshx"
 	"github.com/niljub/vastly/internal/vast"
 	"github.com/niljub/vastly/internal/vram"
-	"golang.org/x/crypto/ssh"
 )
 
 type Runtime struct {
-	Vast      *vast.Client
-	Stdout    io.Writer
-	Stderr    io.Writer
-	Stdin     io.Reader
-	Interrupt <-chan struct{} // optional test hook; nil uses OS signals only
+	Vast       *vast.Client
+	Stdout     io.Writer
+	Stderr     io.Writer
+	Stdin      io.Reader
+	ConfirmAll func([]int64) error
+	Interrupt  <-chan struct{} // optional test hook; nil uses OS signals only
 }
 
 type activeLease struct {
-	mu          sync.Mutex
-	label       string
-	id          int64
-	model       string
-	backend     string
-	apiKey      string
+	owner       string
 	interrupted atomic.Bool
-	cancel      context.CancelFunc
 	ctx         context.Context
-	envPath     string
+	record      *State // only the foreground owner mutates the journal
 }
 
 type retryOfferError struct {
@@ -131,16 +128,16 @@ func (rt *Runtime) Price(m catalog.Model, context int, f vast.Filter) (vast.Pric
 	if f.DiskGB <= 0 {
 		f.DiskGB = launch.DiskGB(m)
 	}
-	if f.MaxPrice <= 0 {
-		f.MaxPrice = config.DefaultMaxPrice
+	if !validRate(f.MaxPrice) {
+		return vast.PriceRange{}, est, fmt.Errorf("max price must be finite and positive")
 	}
-	slowM, slowH, measured := SlowHostIDs(30)
-	if f.ExcludeMachines == nil {
-		f.ExcludeMachines = slowM
+	if f.MinRealDownMBps <= 0 {
+		f.MinRealDownMBps = 30
 	}
-	if f.ExcludeHosts == nil {
-		f.ExcludeHosts = slowH
-	}
+	slowM, slowH, measured := SlowHostIDs(f.MinRealDownMBps)
+	maps.Copy(slowM, f.ExcludeMachines)
+	maps.Copy(slowH, f.ExcludeHosts)
+	f.ExcludeMachines, f.ExcludeHosts = slowM, slowH
 	offers, err := rt.Vast.SearchOffers(f)
 	if err != nil {
 		return vast.PriceRange{}, est, err
@@ -157,20 +154,20 @@ func PrintPrice(w io.Writer, m catalog.Model, est vram.Estimate, pr vast.PriceRa
 	fmt.Fprintf(w, "backend:   %s\n", m.Backend)
 	fmt.Fprintf(w, "vram est:  %d MB (%s weights + %s kv)\n", est.TotalMB, vram.FormatGB(est.WeightBytes), vram.FormatGB(est.KVBytes))
 	fmt.Fprintf(w, "disk:      %d GB\n", diskGB)
-	fmt.Fprintf(w, "max price: $%.2f/hr\n", maxPrice)
+	fmt.Fprintf(w, "max price: $%g/hr\n", maxPrice)
 	if pr.Count == 0 {
 		fmt.Fprintf(w, "offers:    0 matching live offers\n")
 		return
 	}
 	fmt.Fprintf(w, "offers:    %d\n", pr.Count)
-	fmt.Fprintf(w, "cheapest:  $%.3f/hr  ready ~%s%s\n", pr.Cheapest, vast.FormatETA(pr.CheapestETA), dcMark(pr.CheapestOffer))
-	fmt.Fprintf(w, "typical:   $%.3f/hr  ready ~%s%s\n", pr.Typical, vast.FormatETA(pr.TypicalETA), dcMark(typicalOffer(pr)))
-	fmt.Fprintf(w, "fastest:   $%.3f/hr  ready ~%s%s\n", pr.Fastest, vast.FormatETA(pr.FastestETA), dcMark(fastestOffer(pr)))
+	fmt.Fprintf(w, "cheapest:  $%g/hr  ready ~%s%s\n", pr.Cheapest, vast.FormatETA(pr.CheapestETA), dcMark(pr.CheapestOffer))
+	fmt.Fprintf(w, "typical:   $%g/hr  ready ~%s%s\n", pr.Typical, vast.FormatETA(pr.TypicalETA), dcMark(pr.TypicalOffer))
+	fmt.Fprintf(w, "fastest:   $%g/hr  ready ~%s%s\n", pr.Fastest, vast.FormatETA(pr.FastestETA), dcMark(pr.FastestOffer))
 	if pr.ETALow > 0 && pr.ETAHigh > pr.ETALow {
 		fmt.Fprintf(w, "ready eta: %s-%s (conservative, host-specific)\n", vast.FormatETA(pr.ETALow), vast.FormatETA(pr.ETAHigh))
 	}
 	if pr.ChosenOffer.ID != 0 {
-		fmt.Fprintf(w, "chosen:    offer %d  $%.3f/hr%s\n", pr.ChosenOffer.ID, pr.ChosenOffer.DPHTotal, dcMark(pr.ChosenOffer))
+		fmt.Fprintf(w, "chosen:    offer %d  $%g/hr%s\n", pr.ChosenOffer.ID, pr.ChosenOffer.DPHTotal, dcMark(pr.ChosenOffer))
 	}
 }
 
@@ -181,18 +178,8 @@ func dcMark(o vast.Offer) string {
 	return ""
 }
 
-func typicalOffer(pr vast.PriceRange) vast.Offer {
-	if pr.ChosenOffer.DPHTotal == pr.Typical {
-		return pr.ChosenOffer
-	}
-	return pr.CheapestOffer
-}
-
-func fastestOffer(pr vast.PriceRange) vast.Offer {
-	return pr.ChosenOffer
-}
-
 type UpOptions struct {
+	ReplaceID       int64
 	Model           catalog.Model
 	Context         int
 	MaxPrice        float64
@@ -212,136 +199,186 @@ type UpOptions struct {
 	PullTimeout     time.Duration
 }
 
+func validRate(n float64) bool { return n > 0 && !math.IsInf(n, 0) && !math.IsNaN(n) }
+
 func (rt *Runtime) Up(opt UpOptions) error {
-	if err := rt.reconcileRecorded(); err != nil {
+	if !validRate(opt.MaxPrice) || opt.ReplaceID < 0 || opt.Timeout < 0 {
+		return errors.New("expected a finite positive max price, valid replacement ID and positive timeout")
+	}
+	if opt.Timeout == 0 {
+		opt.Timeout = 30 * time.Minute
+	}
+	if opt.MaxRetries <= 0 {
+		opt.MaxRetries = 3
+	}
+	if opt.EnvPath == "" {
+		dir, err := config.Dir()
+		if err != nil {
+			return err
+		}
+		opt.EnvPath = filepath.Join(dir, "endpoint.env")
+	}
+	path, err := filepath.Abs(opt.EnvPath)
+	if err != nil {
 		return err
 	}
+	opt.EnvPath = path
+	if !strings.HasSuffix(strings.ToLower(path), ".env") {
+		return errors.New("choose an endpoint file ending in .env")
+	}
+	unlock, err := acquire("session")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if upProcessAlive() {
+		return fmt.Errorf("a previous up process may still be active; check vastly status before retrying")
+	}
+	previous, err := rt.recorded()
+	if err != nil {
+		return err
+	}
+	if previous != nil && (opt.ReplaceID == 0 || opt.ReplaceID != previous.InstanceID) {
+		return fmt.Errorf("recorded lease %s (id %d) is unresolved; run vastly status and vastly down before renting again", previous.Label, previous.InstanceID)
+	}
+	if previous == nil && opt.ReplaceID != 0 {
+		return errors.New("replacement ID does not match a recorded lease")
+	}
+	pending, err := rt.readCleanup()
+	if err != nil {
+		return err
+	}
+	if len(pending.Pending) > 0 {
+		return fmt.Errorf("unresolved cleanup for %v; run vastly down <id> first", pending.Pending)
+	}
+	if previous == nil {
+		if err := envfile.CheckAvailable(path); err != nil {
+			return err
+		}
+	}
+	if err := WritePID(); err != nil {
+		return err
+	}
+	defer func() { _ = ClearPID() }()
 	lease, stop := rt.beginLease()
 	defer stop()
-	for {
-		err := rt.upOnce(opt, lease)
-		var retry retryOfferError
-		if errors.As(err, &retry) {
-			if lease.interrupted.Load() {
-				return rt.finishInterrupt(lease)
-			}
-			opt = retry.opt
-			continue
-		}
-		if lease.interrupted.Load() && err == nil {
-			return rt.finishInterrupt(lease)
-		}
+	startup, cancel := context.WithTimeout(lease.ctx, opt.Timeout)
+	defer cancel()
+	m, err := hf.Prepare(startup, opt.Model, opt.Backend, opt.Context, opt.DiskGB)
+	if err != nil {
 		return err
+	}
+	opt.Model = m
+	if warn := backend.WarnUnsupported(m.Backend, m.Architecture); warn != "" {
+		fmt.Fprintf(rt.err(), "warning: %s\n", warn)
+	}
+	if previous != nil {
+		if err := startup.Err(); err != nil {
+			return err
+		}
+		if err := rt.destroyRecorded(previous); err != nil {
+			return err
+		}
+		if err := envfile.CheckAvailable(path); err != nil {
+			return err
+		}
+	}
+	reader := bufio.NewReader(rt.in())
+	for {
+		if err := startup.Err(); err != nil {
+			return err
+		}
+		attempt := *rt
+		attempt.Vast = rt.Vast.WithContext(startup)
+		err := attempt.upOnce(startup, opt, lease, reader)
+		if lease.record != nil {
+			// Once a request may have been accepted, only this path owns teardown.
+			if cleanupErr := rt.destroyRecorded(lease.record); cleanupErr != nil {
+				return errors.Join(err, cleanupErr)
+			}
+			lease.record = nil
+		}
+		var retry retryOfferError
+		if !errors.As(err, &retry) {
+			return err
+		}
+		opt = retry.opt
 	}
 }
 
 func (rt *Runtime) beginLease() (*activeLease, func()) {
 	ctx, cancel := signal.NotifyContext(context.Background(), notifySignals()...)
-	lease := &activeLease{cancel: cancel, ctx: ctx}
-	done := make(chan struct{})
+	owner, err := randomID()
+	if err != nil {
+		cancel()
+	}
+	lease := &activeLease{ctx: ctx, owner: owner}
 	go func() {
-		select {
-		case <-ctx.Done():
-			lease.interrupted.Store(true)
-		case <-rt.Interrupt:
-			lease.interrupted.Store(true)
-			cancel()
-		case <-done:
-		}
-	}()
-	go func() {
-		t := time.NewTicker(200 * time.Millisecond)
+		t := time.NewTicker(150 * time.Millisecond)
 		defer t.Stop()
 		for {
 			select {
-			case <-done:
-				return
 			case <-ctx.Done():
 				return
+			case <-rt.Interrupt:
 			case <-t.C:
-				if stopRequested() {
-					lease.interrupted.Store(true)
-					cancel()
-					return
+				if !stopRequested(owner) {
+					continue
 				}
 			}
+			lease.interrupted.Store(true)
+			cancel()
+			return
 		}
 	}()
-	return lease, func() {
-		close(done)
-		cancel()
+	return lease, cancel
+}
+
+// A terminal read must not hold the session lock on cancellation.
+// The CLI exits on cancellation, so the reader is not reused then.
+func prompt(ctx context.Context, in *bufio.Reader) error {
+	answer := make(chan string, 1)
+	go func() { line, _ := in.ReadString('\n'); answer <- strings.TrimSpace(line) }()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case line := <-answer:
+		if !strings.EqualFold(line, "yes") && !strings.EqualFold(line, "y") {
+			return errors.New("cancelled")
+		}
+		return ctx.Err()
 	}
 }
 
-func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
+func (rt *Runtime) upOnce(ctx context.Context, opt UpOptions, lease *activeLease, in *bufio.Reader) error {
 	m := opt.Model
-	if opt.Backend != "" {
-		b, err := backend.Normalize(opt.Backend)
-		if err != nil {
-			return err
-		}
-		if b != "" {
-			m.Backend = b
-		}
-	}
-	if warn := backend.WarnUnsupported(m.Backend, m.Architecture); warn != "" {
-		fmt.Fprintf(rt.err(), "warning: %s\n", warn)
-	}
-	if err := hf.RequireAccess(m.Repo, config.HFToken()); err != nil {
-		return err
-	}
-	if err := hf.RequireCompleteShards(m.Files); err != nil {
-		return err
-	}
-	if len(m.Files) > 0 {
-		if err := hf.VerifyArtifacts(m.Repo, m.Files, config.HFToken()); err != nil {
-			return err
-		}
-	}
-	if opt.MaxPrice <= 0 {
-		opt.MaxPrice = config.DefaultMaxPrice
-	}
-	if opt.Timeout <= 0 {
-		opt.Timeout = 30 * time.Minute
-	}
-	if opt.EnvPath == "" {
-		opt.EnvPath = ".env"
-	}
-	if opt.MaxRetries <= 0 {
-		opt.MaxRetries = 3
-	}
-	_ = WritePID()
-	defer func() { _ = ClearPID() }()
-
 	f := opt.Filter
-	if f.MaxPrice <= 0 {
-		f.MaxPrice = opt.MaxPrice
-	}
-	diskGB := launch.ResolveDiskGB(m, opt.DiskGB)
-	f.DiskGB = diskGB
+	f.MaxPrice = opt.MaxPrice
+	f.MinRealDownMBps = opt.MinRealDownMBps
+	f.DiskGB = launch.ResolveDiskGB(m, opt.DiskGB)
 	pr, est, err := rt.Price(m, opt.Context, f)
 	if err != nil {
 		return err
 	}
-	PrintPrice(rt.out(), m, est, pr, opt.MaxPrice, diskGB)
+	PrintPrice(rt.out(), m, est, pr, opt.MaxPrice, f.DiskGB)
 	if pr.Count == 0 {
-		return fmt.Errorf("no live offers fit this model under $%.2f/hr", opt.MaxPrice)
+		return fmt.Errorf("no live offers fit this model under $%g/hr", opt.MaxPrice)
 	}
 	offer := pr.ChosenOffer
-	if offer.ID == 0 {
-		offer = pr.CheapestOffer
+	if offer.ID <= 0 || !validRate(offer.DPHTotal) || offer.DPHTotal > opt.MaxPrice {
+		return errors.New("missing or invalid offer quote")
 	}
-	fmt.Fprintf(rt.out(), "renting:   offer %d  %dx %s  $%.3f/hr incl. storage%s\n", offer.ID, max(offer.NumGPUs, 1), offer.GPUName, offer.DPHTotal, dcMark(offer))
-	fmt.Fprintf(rt.out(), "host:      advertised inet_down=%.0f (unreliable)  gpu_mem_bw=%.0f GB/s  compute_cap=%.1f\n", offer.InetDown, offer.GPUMemBW, float64(offer.ComputeCap)/100)
+	fmt.Fprintf(rt.out(), "offer %d: %dx %s, %d GB disk, quoted $%g/hr%s (transfer may be billed separately)\n", offer.ID, offer.NumGPUs, offer.GPUName, f.DiskGB, offer.DPHTotal, dcMark(offer))
+	if deadline, ok := ctx.Deadline(); ok && pr.ETAHigh > time.Until(deadline) {
+		fmt.Fprintln(rt.err(), "warning: estimated startup may exceed the remaining timeout; startup can incur charges")
+	}
 	if !opt.Yes {
-		fmt.Fprintf(rt.out(), "rent this GPU? [y/N] ")
-		line, _ := bufio.NewReader(rt.in()).ReadString('\n')
-		if strings.ToLower(strings.TrimSpace(line)) != "y" && strings.ToLower(strings.TrimSpace(line)) != "yes" {
-			return fmt.Errorf("cancelled")
+		_, _ = fmt.Fprint(rt.out(), "rent this GPU? [y/N] ")
+		if err := prompt(ctx, in); err != nil {
+			return err
 		}
 	}
-
-	if _, err := config.EnsureDir(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	keyPath, err := config.SSHKeyPath()
@@ -355,7 +392,6 @@ func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
 	if err := rt.ensureSSHKey(kp.Public); err != nil {
 		return err
 	}
-
 	apiKey, err := randomKey()
 	if err != nil {
 		return err
@@ -364,262 +400,200 @@ func (rt *Runtime) upOnce(opt UpOptions, lease *activeLease) error {
 	if err != nil {
 		return err
 	}
-	label := vast.LabelFor(labelID)
-	lease.mu.Lock()
-	lease.label = label
-	lease.model = servedName(m)
-	lease.backend = m.Backend
-	lease.apiKey = apiKey
-	lease.id = 0
-	lease.mu.Unlock()
-	lease.envPath = opt.EnvPath
-	if err := Save(&State{Label: label, Model: servedName(m), Repo: m.Repo, Backend: m.Backend, APIKey: apiKey}); err != nil {
-		return err
-	}
-	if lease.interrupted.Load() {
-		return rt.finishInterrupt(lease)
-	}
-	ctx := ContextFor(m, opt.Context)
+	st := &State{Account: rt.account(), Owner: lease.owner, Label: vast.LabelFor(labelID), Model: servedName(m), Repo: m.Repo, Backend: m.Backend, APIKey: apiKey, Quote: offer.DPHTotal}
+	rt.Vast = rt.Vast.WithContext(ctx, apiKey)
 	req := vast.CreateRequest{
-		Image:         backend.Image(m.Backend),
-		Label:         label,
-		Disk:          diskGB,
-		Runtype:       "ssh_direct",
-		Onstart:       launch.Onstart(m, ctx, apiKey, config.HFToken()),
-		Env:           launch.Env(m, apiKey, config.HFToken()),
-		CancelUnavail: true,
+		Image: backend.Image(m.Backend), Label: st.Label, Disk: f.DiskGB, Runtype: "ssh_direct",
+		Onstart: launch.Onstart(m, ContextFor(m, opt.Context), apiKey, ""), Env: launch.Env(m, apiKey, ""), CancelUnavail: true,
 	}
-
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := Save(st); err != nil {
+		return err
+	}
+	lease.record = st
 	id, err := rt.Vast.CreateInstance(offer.ID, req)
-	if lease.interrupted.Load() {
-		if id != 0 {
-			lease.setID(id)
-			_ = Save(&State{InstanceID: id, Label: label, Model: servedName(m), Repo: m.Repo, Backend: m.Backend, APIKey: apiKey})
-		}
-		return rt.finishInterrupt(lease)
-	}
 	if err != nil {
-		return rt.handleCreateFailure(opt, f, offer, lease, err)
-	}
-	lease.setID(id)
-	if err := Save(&State{InstanceID: id, Label: label, Model: servedName(m), Repo: m.Repo, Backend: m.Backend, APIKey: apiKey, DPHTotal: offer.DPHTotal}); err != nil {
-		_ = rt.destroyLease(lease, "state write failed")
-		return err
-	}
-	fmt.Fprintf(rt.out(), "instance:  %d (%s)\n", id, label)
-
-	destroy := func(reason string) error {
-		return rt.destroyLease(lease, reason)
-	}
-
-	deadline := time.Now().Add(opt.Timeout)
-	stall := NewStallWatch(opt.PullStall, opt.PullTimeout)
-	if lease.interrupted.Load() {
-		return rt.finishInterrupt(lease)
-	}
-	inst, err := rt.waitRunning(id, deadline, stall, opt.Verbose)
-	if lease.interrupted.Load() {
-		return rt.finishInterrupt(lease)
-	}
-	if err != nil {
-		var stalled pullStallError
-		if errors.As(err, &stalled) {
-			_ = SaveHostMeasure(offer.MachineID, offer.HostID, 0)
-			if derr := destroy("image pull stalled"); derr != nil {
-				return derr
+		var ambiguous *vast.AmbiguousCreateError
+		if errors.As(err, &ambiguous) && ambiguous.ReportedID > 0 {
+			st.InstanceID = ambiguous.ReportedID
+			if persistErr := Save(st); persistErr != nil {
+				return errors.Join(err, persistErr)
 			}
-			return rt.retryNextHost(opt, f, offer, stalled.Error(), 0)
 		}
-		if derr := destroy("failed to start"); derr != nil {
-			return derr
+		if vast.IsCreateRefused(err) {
+			// Definitive refusal: no accepted request to reconcile.
+			if clearErr := Clear(); clearErr != nil {
+				return errors.Join(err, clearErr)
+			}
+			lease.record = nil
+			if vast.IsCreateRetryable(err) {
+				return rt.retryNextHost(opt, f, offer, err.Error(), 0)
+			}
 		}
 		return err
 	}
-	if fatal := rt.fatalFromInstance(inst); fatal != "" {
-		if derr := destroy("fatal container error"); derr != nil {
-			return derr
-		}
-		return fatalInstanceError(fatal)
+	st.InstanceID = id
+	if err := Save(st); err != nil {
+		return err
 	}
-
-	remotePort := backend.Port(m.Backend)
-	var baseURL string
-	var tunnel *sshx.Tunnel
-	localPort := 0
-
-	if inst.SSHHost == "" || inst.SSHPort == 0 {
-		if derr := destroy("missing ssh endpoint"); derr != nil {
-			return derr
-		}
-		return fmt.Errorf("instance has no ssh host/port")
+	fmt.Fprintf(rt.out(), "instance:  %d (%s)\n", id, st.Label)
+	err = rt.serve(ctx, lease.ctx, st, opt, kp, offer)
+	var slow slowDownloadError
+	var stalled pullStallError
+	if (errors.As(err, &slow) || errors.As(err, &stalled)) && ctx.Err() == nil {
+		_ = SaveHostMeasure(offer.MachineID, offer.HostID, slow.MBps)
+		return rt.retryNextHost(opt, f, offer, err.Error(), slow.MBps)
 	}
-	fmt.Fprintf(rt.out(), "ssh:       %s:%d\n", inst.SSHHost, inst.SSHPort)
-	client, err := sshx.WaitSSHContext(lease.ctx, inst.SSHHost, inst.SSHPort, "root", kp.Signer, deadline)
+	return err
+}
+
+func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions, kp *sshx.KeyPair, offer vast.Offer) error {
+	m := opt.Model
+	stall := NewStallWatch(opt.PullStall, opt.PullTimeout)
+	inst, err := rt.waitRunning(ctx, st, stall, opt.Verbose)
 	if err != nil {
-		if lease.interrupted.Load() {
-			return rt.finishInterrupt(lease)
-		}
-		if derr := destroy("ssh failed"); derr != nil {
-			return derr
-		}
 		return err
 	}
-	lp, err := sshx.FreePort()
+	if strings.TrimSpace(inst.SSHHost) == "" || inst.SSHPort <= 0 || inst.SSHPort > 65535 {
+		return errors.New("instance has no valid SSH host/port")
+	}
+	st.SSHHost, st.SSHPort = inst.SSHHost, inst.SSHPort
+	st.DPHTotal = inst.DPHTotal
+	fmt.Fprintf(rt.out(), "actual:    $%g/hr\nssh:       %s:%d\n", st.DPHTotal, inst.SSHHost, inst.SSHPort)
+	deadline, _ := ctx.Deadline()
+	client, err := sshx.WaitSSHContext(ctx, inst.SSHHost, inst.SSHPort, "root", kp.Signer, deadline)
+	if err != nil {
+		return err
+	}
+	st.RemotePort = backend.Port(m.Backend)
+	tunnel, err := sshx.StartTunnel(client, 0, st.RemotePort)
 	if err != nil {
 		_ = client.Close()
-		if derr := destroy("local port"); derr != nil {
-			return derr
-		}
-		return err
-	}
-	tunnel, err = sshx.StartTunnel(client, lp, remotePort)
-	if err != nil {
-		_ = client.Close()
-		if derr := destroy("tunnel failed"); derr != nil {
-			return derr
-		}
 		return err
 	}
 	defer func() { _ = tunnel.Close() }()
-	localPort = lp
-	if host, p, err := splitHostPort(tunnel.Local); err == nil {
-		localPort = p
-		baseURL = fmt.Sprintf("http://%s:%d/v1", host, p)
-	} else {
-		baseURL = fmt.Sprintf("http://127.0.0.1:%d/v1", lp)
-	}
-
-	fmt.Fprintf(rt.out(), "waiting for /v1/models ...\n")
-	var sshForProgress *ssh.Client
-	if tunnel != nil {
-		sshForProgress = tunnel.Client()
-	}
-	minMBps := opt.MinRealDownMBps
-	if minMBps <= 0 {
-		minMBps = 30
-	}
-	maxETA := opt.MaxDownloadETA
-	if maxETA <= 0 {
-		maxETA = 25 * time.Minute
-	}
-	if err := rt.waitHealthy(id, baseURL, apiKey, deadline, m, sshForProgress, minMBps, maxETA, stall, opt.Verbose); err != nil {
-		var slow slowDownloadError
-		if errors.As(err, &slow) {
-			_ = SaveHostMeasure(offer.MachineID, offer.HostID, slow.MBps)
-			if derr := destroy("slow download"); derr != nil {
-				return derr
-			}
-			return rt.retryNextHost(opt, f, offer, slow.Error(), slow.MBps)
-		}
-		var stalled pullStallError
-		if errors.As(err, &stalled) {
-			_ = SaveHostMeasure(offer.MachineID, offer.HostID, 0)
-			if derr := destroy("image pull stalled"); derr != nil {
-				return derr
-			}
-			return rt.retryNextHost(opt, f, offer, stalled.Error(), 0)
-		}
-		if derr := destroy("health check failed"); derr != nil {
-			return derr
-		}
+	_, port, err := splitHostPort(tunnel.Local)
+	if err != nil {
 		return err
 	}
-	if sshForProgress != nil {
-		if n, err := measureDownload(sshForProgress); err == nil && n > 0 {
-			// Record a successful host using the catalog size over a nominal window if we have no better sample.
-			_ = n
-		}
-	}
-	fmt.Fprintf(rt.out(), "health:    ok\n")
-	if err := ConfirmReady(baseURL, apiKey, servedName(m)); err != nil {
-		if lease.interrupted.Load() {
-			return rt.finishInterrupt(lease)
-		}
-		if derr := destroy("completion not ready"); derr != nil {
-			return derr
-		}
+	st.LocalPort = port
+	st.BaseURL = "http://" + tunnel.Local + "/v1"
+	fmt.Fprintln(rt.out(), "waiting for /v1/models ...")
+	if err := rt.waitHealthy(ctx, st, opt, tunnel, stall, offer); err != nil {
 		return err
 	}
-	if err := ToolCallCheck(baseURL, apiKey, servedName(m)); err != nil {
+	if err := ConfirmReadyContext(ctx, st.BaseURL, st.APIKey, st.Model); err != nil {
+		return err
+	}
+	// A transport failure is not evidence that the model lacks tool support.
+	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	if err := ToolCallCheckContext(probeCtx, st.BaseURL, st.APIKey, st.Model); err != nil {
 		fmt.Fprintf(rt.err(), "warning: %v\n", err)
 	}
-	status, probeErr := AutoToolProbe(baseURL, apiKey, servedName(m), 3)
-	if probeErr != nil && status != "ok" {
-		fmt.Fprintf(rt.err(), "warning: auto tool probe: %v\n", probeErr)
+	status, err := AutoToolProbeContext(probeCtx, st.BaseURL, st.APIKey, st.Model, 3)
+	cancel()
+	if err != nil {
+		fmt.Fprintf(rt.err(), "warning: auto tool probe: %v\n", err)
 	}
-	if status == "ok" {
-		fmt.Fprintf(rt.out(), "tools:     ok\n")
-	} else {
-		fmt.Fprintf(rt.out(), "tools:     unreliable (auto mode returns text)\n")
-		status = "unreliable"
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if err := catalog.SaveToolResult(m.Name, m.Backend, status); err != nil {
-		fmt.Fprintf(rt.err(), "warning: could not save tool result: %v\n", err)
+	fmt.Fprintf(rt.out(), "tools:     %s\n", status)
+	if status != catalog.ToolsUnknown {
+		if err := catalog.SaveToolResult(m.Name, m.Backend, status); err != nil {
+			fmt.Fprintf(rt.err(), "warning: could not save tool result: %v\n", err)
+		}
 	}
-
-	st := &State{
-		InstanceID: id,
-		Label:      label,
-		Model:      servedName(m),
-		Repo:       m.Repo,
-		Backend:    m.Backend,
-		APIKey:     apiKey,
-		LocalPort:  localPort,
-		RemotePort: remotePort,
-		BaseURL:    baseURL,
-		DPHTotal:   offer.DPHTotal,
-		SSHHost:    inst.SSHHost,
-		SSHPort:    inst.SSHPort,
+	select {
+	case <-tunnel.Done():
+		return errors.New("SSH tunnel lost before readiness")
+	default:
 	}
-	if st.DPHTotal == 0 {
-		st.DPHTotal = inst.DPHTotal
+	if _, err := rt.checkTerms(st); err != nil {
+		return err
 	}
+	st.EnvPath = opt.EnvPath
 	if err := Save(st); err != nil {
-		if derr := destroy("state write failed"); derr != nil {
-			return derr
-		}
 		return err
 	}
-	if err := envfile.Write(opt.EnvPath, envfile.Endpoint{BaseURL: baseURL, APIKey: apiKey, Model: servedName(m)}); err != nil {
-		if derr := destroy("env write failed"); derr != nil {
-			return derr
-		}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	fmt.Fprintf(rt.out(), "\nendpoint ready\n")
-	fmt.Fprintf(rt.out(), "OPENAI_BASE_URL=%s\n", baseURL)
-	fmt.Fprintf(rt.out(), "OPENAI_API_KEY=%s\n", apiKey)
-	fmt.Fprintf(rt.out(), "MODEL=%s\n", servedName(m))
-	fmt.Fprintf(rt.out(), "wrote %s\n", opt.EnvPath)
-	fmt.Fprintf(rt.out(), "tunnel is in the foreground; Ctrl-C destroys the instance\n")
-	fmt.Fprintf(rt.out(), "in another terminal: source .env && vastly goose\n")
-
+	if err := envfile.WriteOwned(st.EnvPath, st.endpoint()); err != nil {
+		return err
+	}
+	st.Ready = true
+	if err := Save(st); err != nil {
+		return err
+	}
+	select {
+	case <-tunnel.Done():
+		return errors.New("SSH tunnel lost while saving endpoint")
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fmt.Fprintf(rt.out(), "\nendpoint ready\nOPENAI_BASE_URL=%s\nMODEL=%s\nwrote private endpoint settings to %s\n", st.BaseURL, st.Model, st.EnvPath)
+	fmt.Fprintln(rt.out(), "tunnel is in the foreground; Ctrl-C destroys the instance")
+	fmt.Fprintln(rt.out(), "in another terminal: vastly goose")
 	if !opt.Hold {
 		return nil
 	}
-	stopBeat := make(chan struct{})
-	defer close(stopBeat)
-	go func() {
-		t := time.NewTicker(30 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-stopBeat:
-				return
-			case <-t.C:
-				if tunnel != nil {
-					_, _ = sshx.Run(tunnel.Client(), "touch /tmp/vastly-heartbeat", 5*time.Second)
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-lifetime.Done():
+			return fmt.Errorf("interrupted: %w", lifetime.Err())
+		case <-tunnel.Done():
+			return errors.New("SSH tunnel lost; stopping rental")
+		case <-t.C:
+			if err := checkRunningWithRetry(lifetime, func() error {
+				_, err := sshx.RunContext(lifetime, client, "touch /tmp/vastly-heartbeat", 5*time.Second)
+				return err
+			}, func(error) bool {
+				select {
+				case <-tunnel.Done():
+					return false
+				default:
+					return true
 				}
+			}); err != nil {
+				return fmt.Errorf("heartbeat failed: %w", err)
+			}
+			// Startup may have expired. Use the foreground lifetime to recheck
+			// identity and billing, without letting a hung request starve the watchdog.
+			checkCtx, cancel := context.WithTimeout(lifetime, 10*time.Second)
+			active := *rt
+			active.Vast = rt.Vast.WithContext(checkCtx)
+			err := checkRunningWithRetry(checkCtx, func() error { _, err := active.checkTerms(st); return err }, transientTerms)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("cannot verify running rental: %w", err)
 			}
 		}
-	}()
-	for !lease.interrupted.Load() {
-		time.Sleep(200 * time.Millisecond)
 	}
-	return rt.finishInterrupt(lease)
 }
 
+// Retry once while the lease is live. Ownership and price errors are definitive.
+func checkRunningWithRetry(ctx context.Context, check func() error, retry func(error) bool) error {
+	err := check()
+	if err == nil || !retry(err) {
+		return err
+	}
+	if err := wait(ctx, 250*time.Millisecond); err != nil {
+		return err
+	}
+	return check()
+}
+func transientTerms(err error) bool {
+	var api *vast.HTTPError
+	var network net.Error
+	return (errors.As(err, &api) && api.Status >= 500) || errors.As(err, &network)
+}
 func servedName(m catalog.Model) string {
 	if m.Backend == backend.VLLM {
 		return m.Repo
@@ -644,7 +618,6 @@ func (e slowDownloadError) Error() string {
 
 type pullStallError struct {
 	Reason string
-	Status string
 }
 
 func (e pullStallError) Error() string {
@@ -652,156 +625,6 @@ func (e pullStallError) Error() string {
 		return "image pull stalled"
 	}
 	return e.Reason
-}
-
-func (l *activeLease) setID(id int64) {
-	l.mu.Lock()
-	l.id = id
-	l.mu.Unlock()
-}
-
-func (rt *Runtime) finishInterrupt(lease *activeLease) error {
-	if err := rt.destroyLease(lease, "interrupt"); err != nil {
-		return err
-	}
-	return fmt.Errorf("interrupted")
-}
-
-func (rt *Runtime) handleCreateFailure(opt UpOptions, f vast.Filter, offer vast.Offer, lease *activeLease, createErr error) error {
-	if vast.IsAuthError(createErr) {
-		_ = Clear()
-		return createErr
-	}
-	if err := rt.reconcileLabel(lease); err != nil {
-		return err
-	}
-	lease.mu.Lock()
-	id := lease.id
-	lease.mu.Unlock()
-	if id != 0 {
-		if derr := rt.destroyLease(lease, "unresolved create"); derr != nil {
-			return derr
-		}
-		return fmt.Errorf("create was unresolved for offer %d: %v; rental was cleaned up", offer.ID, createErr)
-	}
-	if vast.IsCreateRetryable(createErr) {
-		_ = Clear()
-		fmt.Fprintf(rt.out(), "offer %d create failed: %v\n", offer.ID, createErr)
-		return rt.retryNextHost(opt, f, offer, createErr.Error(), 0)
-	}
-	fmt.Fprintf(rt.err(), "create outcome is unresolved for label %s; run vastly down or check the Vast console\n", lease.label)
-	return fmt.Errorf("unresolved create for label %s: %v", lease.label, createErr)
-}
-
-func (rt *Runtime) reconcileRecorded() error {
-	st, err := Load()
-	if err != nil {
-		return err
-	}
-	if st == nil || (st.InstanceID == 0 && st.Label == "") {
-		return nil
-	}
-	list, err := rt.Vast.ListInstances()
-	if err != nil {
-		return fmt.Errorf("unresolved rental recorded; inventory is unknown: %v; run vastly down or check the Vast console", err)
-	}
-	var matches []vast.Instance
-	for _, inst := range list {
-		if st.InstanceID != 0 && inst.ID == st.InstanceID {
-			matches = append(matches, inst)
-			continue
-		}
-		if st.InstanceID == 0 && st.Label != "" && inst.Label == st.Label {
-			matches = append(matches, inst)
-		}
-	}
-	if len(matches) == 0 {
-		return Clear()
-	}
-	if len(matches) > 1 {
-		return fmt.Errorf("unresolved rental matches %d instances; run vastly down --all or check the Vast console", len(matches))
-	}
-	id := matches[0].ID
-	fmt.Fprintf(rt.out(), "reconciling recorded instance %d\n", id)
-	if err := rt.Vast.DestroyInstance(id); err != nil && !vast.IsGone(err) {
-		return fmt.Errorf("could not destroy recorded instance %d: %v; run vastly down or check the Vast console", id, err)
-	}
-	if err := rt.verifyGone(id); err != nil {
-		return err
-	}
-	return Clear()
-}
-
-func (rt *Runtime) reconcileLabel(lease *activeLease) error {
-	lease.mu.Lock()
-	label := lease.label
-	id := lease.id
-	lease.mu.Unlock()
-	if id != 0 || label == "" {
-		return nil
-	}
-	list, err := rt.Vast.ListInstances()
-	if err != nil {
-		fmt.Fprintf(rt.err(), "could not look up instance labeled %s: %v; run vastly down or check the Vast console\n", label, err)
-		return fmt.Errorf("unresolved create for label %s: %v", label, err)
-	}
-	for _, inst := range list {
-		if inst.Label == label {
-			lease.setID(inst.ID)
-			_ = Save(&State{InstanceID: inst.ID, Label: label, Model: lease.model, Backend: lease.backend, APIKey: lease.apiKey})
-			return nil
-		}
-	}
-	return nil
-}
-
-func (rt *Runtime) destroyLease(lease *activeLease, reason string) error {
-	if err := rt.reconcileLabel(lease); err != nil {
-		return err
-	}
-	lease.mu.Lock()
-	id := lease.id
-	label := lease.label
-	lease.mu.Unlock()
-	if id == 0 {
-		if label != "" {
-			list, err := rt.Vast.ListInstances()
-			if err != nil {
-				return fmt.Errorf("unresolved create for label %s: inventory unknown: %v", label, err)
-			}
-			for _, inst := range list {
-				if inst.Label == label {
-					lease.setID(inst.ID)
-					id = inst.ID
-					break
-				}
-			}
-			if id == 0 {
-				return fmt.Errorf("unresolved create for label %s: instance not yet visible; recovery record kept", label)
-			}
-		} else {
-			_ = Clear()
-			return nil
-		}
-	}
-	fmt.Fprintf(rt.err(), "destroying instance %d (%s)\n", id, reason)
-	if err := rt.Vast.DestroyInstance(id); err != nil && !vast.IsGone(err) {
-		fmt.Fprintf(rt.err(), "destroy failed for instance %d: %v; run vastly down or check the Vast console\n", id, err)
-		_ = Save(&State{InstanceID: id, Label: label, Model: lease.model, Backend: lease.backend, APIKey: lease.apiKey})
-		return fmt.Errorf("destroy failed for instance %d: %w", id, err)
-	}
-	if err := rt.verifyGone(id); err != nil {
-		fmt.Fprintf(rt.err(), "%v\n", err)
-		_ = Save(&State{InstanceID: id, Label: label, Model: lease.model, Backend: lease.backend, APIKey: lease.apiKey})
-		return err
-	}
-	_ = Clear()
-	if lease.envPath != "" {
-		if err := envfile.RemoveEndpoint(lease.envPath); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (rt *Runtime) retryNextHost(opt UpOptions, f vast.Filter, offer vast.Offer, reason string, mbps float64) error {
@@ -815,7 +638,7 @@ func (rt *Runtime) retryNextHost(opt UpOptions, f vast.Filter, offer vast.Offer,
 		fmt.Fprintf(rt.out(), "offer %d skipped: %s; retry %d/%d with the next offer\n", offer.ID, reason, next+1, opt.MaxRetries)
 	}
 	retry := opt
-	retry.Yes = true
+	// Interactive consent applies only to the quoted offer.
 	retry.Attempt = next
 	retry.Filter = f
 	if retry.Filter.ExcludeMachines == nil {
@@ -843,7 +666,7 @@ func (rt *Runtime) showPull(prog *progressPrinter, inst *vast.Instance, verbose 
 	if inst == nil {
 		return
 	}
-	prog.line(pullPhase(inst.ActualStatus, inst.StatusMsg), false)
+	prog.line(pullPhase(inst.ActualStatus, redactSecrets(inst.StatusMsg)), false)
 	if verbose {
 		raw := strings.TrimSpace(ansiRE.ReplaceAllString(inst.StatusMsg, ""))
 		if raw != "" {
@@ -883,54 +706,123 @@ func redactSecrets(s string) string {
 	return s
 }
 
-func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.Time, m catalog.Model, client *ssh.Client, minMBps float64, maxETA time.Duration, stall *StallWatch, verbose bool) error {
-	clientWait := 3 * time.Second
-	var last error
-	var lastInst *vast.Instance
+func wait(ctx context.Context, delay time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(delay):
+		return nil
+	}
+}
+
+func (rt *Runtime) checkTerms(st *State) (*vast.Instance, error) {
+	i, err := rt.Vast.GetInstance(st.InstanceID)
+	if err != nil {
+		return nil, err
+	}
+	if i.Label != st.Label {
+		return nil, fmt.Errorf("%w: label mismatch for %d", vast.ErrInventory, st.InstanceID)
+	}
+	if !validRate(i.DPHTotal) || i.DPHTotal > st.Quote {
+		return nil, fmt.Errorf("instance %d returned missing or above-quote rate $%g/hr (agreed $%g/hr)", i.ID, i.DPHTotal, st.Quote)
+	}
+	if st.SSHHost != "" && (st.SSHHost != i.SSHHost || st.SSHPort != i.SSHPort) {
+		return nil, errors.New("instance SSH endpoint changed")
+	}
+
+	switch strings.ToLower(i.ActualStatus) {
+	case "exited", "unknown", "offline", "destroyed", "stopped":
+		return nil, fmt.Errorf("instance %d entered status %s", i.ID, i.ActualStatus)
+	}
+	return i, nil
+}
+
+func (rt *Runtime) checkInstance(st *State) (*vast.Instance, error) {
+	i, err := rt.checkTerms(st)
+	if err != nil {
+		return nil, err
+	}
+	if fatal := rt.fatalFromInstance(i); fatal != "" {
+		return nil, fatalInstanceError(fatal)
+	}
+	return i, nil
+}
+
+func (rt *Runtime) waitRunning(ctx context.Context, st *State, stall *StallWatch, verbose bool) (*vast.Instance, error) {
 	prog := newProgressPrinter(rt.out())
 	defer prog.done()
-	total := catalog.DownloadBytes(m)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		inst, err := rt.checkInstance(st)
+		if err != nil {
+			var apiErr *vast.HTTPError
+			if !errors.As(err, &apiErr) || (apiErr.Status != 404 && apiErr.Status < 500) {
+				return nil, err
+			}
+		} else {
+			if strings.EqualFold(inst.ActualStatus, "running") {
+				prog.line("image: running", true)
+				return inst, nil
+			}
+			rt.showPull(prog, inst, verbose)
+			if stalled, reason := stall.Observe(time.Now(), inst.ActualStatus, inst.StatusMsg); stalled {
+				rt.dumpPullFailure(st.InstanceID, inst)
+				return nil, pullStallError{Reason: reason}
+			}
+		}
+		if err := wait(ctx, 2*time.Second); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (rt *Runtime) waitHealthy(ctx context.Context, st *State, opt UpOptions, tunnel *sshx.Tunnel, stall *StallWatch, offer vast.Offer) error {
+	prog := newProgressPrinter(rt.out())
+	defer prog.done()
+	total := catalog.DownloadBytes(opt.Model)
 	tracker := NewSpeedTrackerFor(total)
+	minMBps, maxETA := opt.MinRealDownMBps, opt.MaxDownloadETA
+	if minMBps <= 0 {
+		minMBps = 30
+	}
+	if maxETA <= 0 {
+		maxETA = 25 * time.Minute
+	}
+	client := tunnel.Client()
 	duFailed := false
 	loading := false
-	for time.Now().Before(deadline) {
-		if rt.Interrupt != nil {
-			select {
-			case <-rt.Interrupt:
-				return fmt.Errorf("interrupted")
-			default:
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tunnel.Done():
+			return errors.New("SSH tunnel lost during startup")
+		default:
+		}
+		inst, err := rt.checkInstance(st)
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(inst.ActualStatus, "running") {
+			rt.showPull(prog, inst, opt.Verbose)
+			if stalled, reason := stall.Observe(time.Now(), inst.ActualStatus, inst.StatusMsg); stalled {
+				return pullStallError{Reason: reason}
 			}
 		}
-		if inst, err := rt.Vast.GetInstance(id); err == nil {
-			lastInst = inst
-			if fatal := rt.fatalFromInstance(inst); fatal != "" {
-				rt.dumpPullFailure(id, inst)
-				return fatalInstanceError(fatal)
-			}
-			st := strings.ToLower(inst.ActualStatus)
-			if st == "exited" || st == "unknown" || st == "offline" {
-				rt.dumpPullFailure(id, inst)
-				return fmt.Errorf("instance entered status %s", inst.ActualStatus)
-			}
-			if st != "running" {
-				rt.showPull(prog, inst, verbose)
-				if stalled, reason := stall.Observe(time.Now(), inst.ActualStatus, inst.StatusMsg); stalled {
-					rt.dumpPullFailure(id, inst)
-					return pullStallError{Reason: reason, Status: inst.StatusMsg}
-				}
-			}
+		if _, err := sshx.RunContext(ctx, client, "touch /tmp/vastly-heartbeat", 5*time.Second); err != nil {
+			return fmt.Errorf("startup heartbeat failed: %w", err)
 		}
-		if err := probeModels(baseURL, apiKey); err == nil {
-			prog.line("ready", true)
-			return nil
-		} else {
-			last = err
+		probeErr := WaitModelsOnceContext(ctx, st.BaseURL, st.APIKey, st.Model)
+		if probeErr == nil && strings.EqualFold(inst.ActualStatus, "running") {
+			if mbps, ok := tracker.WindowMBps(); ok && mbps > 0 {
+				_ = SaveHostMeasure(offer.MachineID, offer.HostID, mbps)
+			}
+			return ctx.Err()
 		}
-		if client != nil {
-			_, _ = sshx.Run(client, "touch /tmp/vastly-heartbeat", 5*time.Second)
-		}
-		if client != nil && !duFailed && total > 0 {
-			n, err := measureDownload(client)
+		if !duFailed && total > 0 {
+			n, err := measureDownload(ctx, client)
 			if err != nil {
 				duFailed = true
 				prog.line("download progress unavailable; waiting for /v1/models", true)
@@ -957,18 +849,14 @@ func (rt *Runtime) waitHealthy(id int64, baseURL, apiKey string, deadline time.T
 					prog.line(FormatProgress("download", shown, total, speed, eta), false)
 				}
 			}
-		} else if loading || client == nil || duFailed {
+		} else if loading || duFailed {
 			prog.line("loading into GPU", false)
 		}
-		time.Sleep(clientWait)
+		if err := wait(ctx, 3*time.Second); err != nil {
+			return fmt.Errorf("waiting for model discovery (%v): %w", probeErr, err)
+		}
 	}
-	rt.dumpPullFailure(id, lastInst)
-	if last == nil {
-		last = fmt.Errorf("health timeout")
-	}
-	return last
 }
-
 func fatalInstanceError(fatal string) error {
 	if vast.IsNoSpace(fatal) {
 		return fmt.Errorf("instance failed: %s; retry with a larger --disk", fatal)
@@ -981,7 +869,7 @@ func (rt *Runtime) fatalFromInstance(inst *vast.Instance) string {
 		return ""
 	}
 	if hit := vast.FatalLog(inst.StatusMsg); hit != "" {
-		return hit + ": " + strings.TrimSpace(inst.StatusMsg)
+		return hit + ": " + redactSecrets(strings.TrimSpace(inst.StatusMsg))
 	}
 	logs, err := rt.Vast.FetchLogs(inst.ID)
 	if err != nil || logs == "" {
@@ -996,109 +884,10 @@ func (rt *Runtime) fatalFromInstance(inst *vast.Instance) string {
 	return ""
 }
 
-func probeModels(baseURL, apiKey string) error {
-	return WaitModelsOnce(baseURL, apiKey)
-}
-
-func (rt *Runtime) waitRunning(id int64, deadline time.Time, stall *StallWatch, verbose bool) (*vast.Instance, error) {
-	prog := newProgressPrinter(rt.out())
-	defer prog.done()
-	var lastInst *vast.Instance
-	for time.Now().Before(deadline) {
-		if rt.Interrupt != nil {
-			select {
-			case <-rt.Interrupt:
-				return nil, fmt.Errorf("interrupted")
-			default:
-			}
-		}
-		inst, err := rt.Vast.GetInstance(id)
-		if err != nil {
-			time.Sleep(5 * time.Second)
-			continue
-		}
-		lastInst = inst
-		if fatal := rt.fatalFromInstance(inst); fatal != "" {
-			rt.dumpPullFailure(id, inst)
-			return nil, fatalInstanceError(fatal)
-		}
-		st := strings.ToLower(inst.ActualStatus)
-		switch st {
-		case "running":
-			prog.line("image: running", true)
-			return inst, nil
-		case "exited", "unknown", "offline":
-			rt.dumpPullFailure(id, inst)
-			return nil, fmt.Errorf("instance entered status %s", inst.ActualStatus)
-		}
-		rt.showPull(prog, inst, verbose)
-		if stalled, reason := stall.Observe(time.Now(), inst.ActualStatus, inst.StatusMsg); stalled {
-			rt.dumpPullFailure(id, inst)
-			return nil, pullStallError{Reason: reason, Status: inst.StatusMsg}
-		}
-		time.Sleep(5 * time.Second)
-	}
-	rt.dumpPullFailure(id, lastInst)
-	return nil, fmt.Errorf("timed out waiting for instance %d", id)
-}
-
-var verifyGoneWait = 15 * time.Second
-
-func (rt *Runtime) verifyGone(id int64) error {
-	deadline := time.Now().Add(verifyGoneWait)
-	var last error
-	for time.Now().Before(deadline) {
-		gone, err := rt.instanceGone(id)
-		if err != nil {
-			last = err
-		} else if gone {
-			return nil
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	if last != nil {
-		return fmt.Errorf("could not verify instance %d deletion: %v; run vastly down or check the Vast console", id, last)
-	}
-	return fmt.Errorf("instance %d still present after destroy; run vastly down or check the Vast console", id)
-}
-
-func (rt *Runtime) stopSession() error {
-	if !upProcessAlive() {
-		return nil
-	}
-	_ = SignalUp()
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		if !upProcessAlive() {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return nil
-}
-
-func (rt *Runtime) instanceGone(id int64) (bool, error) {
-	list, err := rt.Vast.ListInstances()
-	if err != nil {
-		return false, err
-	}
-	for _, inst := range list {
-		if inst.ID != id {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(inst.ActualStatus), "destroyed") {
-			return true, nil
-		}
-		return false, nil
-	}
-	return true, nil
-}
-
 func (rt *Runtime) ensureSSHKey(pub string) error {
 	keys, err := rt.Vast.ListSSHKeys()
 	if err != nil {
-		// Some accounts return a different shape; try to create anyway.
-		return rt.Vast.CreateSSHKey(pub)
+		return err
 	}
 	want := strings.TrimSpace(pub)
 	for _, k := range keys {
@@ -1114,7 +903,21 @@ func (rt *Runtime) Status() error {
 	if err != nil {
 		return err
 	}
-	st, _ := Load()
+	st, err := rt.recorded()
+	if err != nil {
+		return err
+	}
+	if st != nil {
+		fmt.Fprintf(rt.out(), "recorded lease %s (id %d)\n", st.Label, st.InstanceID)
+	}
+	journal, err := rt.readCleanup()
+	if err != nil {
+		return err
+	}
+	if len(journal.Pending) > 0 {
+		fmt.Fprintf(rt.out(), "warning: unresolved cleanup %v; check the Vast console\n", journal.Pending)
+	}
+
 	n := 0
 	now := time.Now()
 	for _, inst := range list {
@@ -1130,16 +933,21 @@ func (rt *Runtime) Status() error {
 			}
 		}
 		price := inst.DPHTotal
-		if st != nil && st.InstanceID == inst.ID && st.DPHTotal > 0 {
-			price = st.DPHTotal
-		}
-		fmt.Fprintf(rt.out(), "instance %d  %s  %s  $%.3f/hr incl. storage  spent~$%.3f  %s\n",
+		fmt.Fprintf(rt.out(), "instance %d  %s  %s  actual $%g/hr  spent~$%.3f  %s\n",
 			inst.ID, inst.Label, inst.ActualStatus, price, cost, inst.GPUName)
-		if st != nil && st.InstanceID == inst.ID {
-			fmt.Fprintf(rt.out(), "  endpoint %s  model %s\n", st.BaseURL, st.Model)
+		if st != nil && st.InstanceID == inst.ID && st.Label == inst.Label {
+			if st.Quote > 0 {
+				fmt.Fprintf(rt.out(), "  initial quote $%g/hr\n", st.Quote)
+			}
+			if st.Ready && !st.Deleting && upProcessAlive() {
+				fmt.Fprintf(rt.out(), "  endpoint %s  model %s\n", st.BaseURL, st.Model)
+			}
 		}
 	}
 	if n == 0 {
+		if st != nil {
+			return fmt.Errorf("recorded lease is not visible; verify in the Vast console before retrying")
+		}
 		fmt.Fprintf(rt.out(), "no vastly instances\n")
 		return nil
 	}
@@ -1158,121 +966,20 @@ func upProcessAlive() bool {
 	if err != nil {
 		return false
 	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	fields := strings.Fields(string(b))
+	if len(fields) == 0 {
+		return false
+	}
+	pid, _ := strconv.Atoi(fields[0])
+	if len(fields) == 2 {
+		if current := processIdentity(pid); current != "" && current != fields[1] {
+			return false
+		}
+	}
 	if pid <= 0 {
 		return false
 	}
 	return processAlive(pid)
-}
-
-func (rt *Runtime) Down(all bool) error {
-	return rt.DownID(all, 0)
-}
-
-func (rt *Runtime) DownID(all bool, wantID int64) error {
-	list, err := rt.Vast.ListInstances()
-	if err != nil {
-		fmt.Fprintf(rt.err(), "could not verify instances: %v; run vastly down or check the Vast console\n", err)
-		return err
-	}
-	st, _ := Load()
-	stoppedSession := false
-	var ids []int64
-	if wantID != 0 {
-		if all {
-			return fmt.Errorf("down <id> cannot be combined with --all")
-		}
-		found := false
-		for _, inst := range list {
-			if inst.ID != wantID {
-				continue
-			}
-			found = true
-			if !vast.IsVastlyLabel(inst.Label) {
-				return fmt.Errorf("instance %d is not a vastly instance", wantID)
-			}
-			ids = append(ids, inst.ID)
-		}
-		if !found {
-			return fmt.Errorf("instance %d not found", wantID)
-		}
-		if st != nil && st.InstanceID == wantID && upProcessAlive() {
-			stoppedSession = true
-			if err := rt.stopSession(); err != nil {
-				return err
-			}
-		}
-	} else if all {
-		for _, inst := range list {
-			if vast.IsVastlyLabel(inst.Label) {
-				ids = append(ids, inst.ID)
-			}
-		}
-	} else {
-		for _, inst := range list {
-			if !vast.IsVastlyLabel(inst.Label) {
-				continue
-			}
-			if st != nil && st.InstanceID != 0 && inst.ID != st.InstanceID {
-				continue
-			}
-			if st != nil && st.InstanceID == 0 && st.Label != "" && inst.Label != st.Label {
-				continue
-			}
-			ids = append(ids, inst.ID)
-		}
-		if len(ids) > 1 {
-			return fmt.Errorf("multiple vastly instances %v; use vastly down <id> or vastly down --all", ids)
-		}
-		if len(ids) == 1 && upProcessAlive() {
-			stoppedSession = true
-			if err := rt.stopSession(); err != nil {
-				return err
-			}
-		}
-	}
-	if all {
-		_ = SignalUp()
-	}
-	if len(ids) == 0 {
-		fmt.Fprintf(rt.out(), "nothing to destroy\n")
-		_ = Clear()
-		return nil
-	}
-	if stoppedSession && st != nil && st.InstanceID != 0 && len(ids) == 1 && ids[0] == st.InstanceID {
-		deadline := time.Now().Add(8 * time.Second)
-		for {
-			gone, err := rt.instanceGone(ids[0])
-			if err == nil && gone {
-				fmt.Fprintf(rt.out(), "stopped session; instance %d destroyed\n", ids[0])
-				_ = Clear()
-				if err := envfile.RemoveEndpoint(".env"); err != nil {
-					return err
-				}
-				return nil
-			}
-			if time.Now().After(deadline) {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-	}
-	for _, id := range ids {
-		fmt.Fprintf(rt.out(), "destroying %d\n", id)
-		if err := rt.Vast.DestroyInstance(id); err != nil && !vast.IsGone(err) {
-			fmt.Fprintf(rt.err(), "destroy failed for instance %d: %v; run vastly down or check the Vast console\n", id, err)
-			return err
-		}
-		if err := rt.verifyGone(id); err != nil {
-			return err
-		}
-		fmt.Fprintf(rt.out(), "destroyed %d\n", id)
-	}
-	_ = Clear()
-	if err := envfile.RemoveEndpoint(".env"); err != nil {
-		return err
-	}
-	return nil
 }
 
 func randomKey() (string, error) {
@@ -1284,7 +991,7 @@ func randomKey() (string, error) {
 }
 
 func randomID() (string, error) {
-	var b [4]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
@@ -1299,11 +1006,4 @@ func splitHostPort(addr string) (string, int, error) {
 func splitHP(addr string) (string, int, error) {
 	h, p, err := netSplit(addr)
 	return h, p, err
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

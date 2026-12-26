@@ -3,6 +3,7 @@
 package session
 
 import (
+	"errors"
 	"os"
 
 	"golang.org/x/sys/windows"
@@ -26,9 +27,15 @@ func processAlive(pid int) bool {
 	return code == stillActive
 }
 
-func interruptUp(pid int) error {
-	// Windows cannot deliver os.Interrupt to another process. Ask up to stop
-	// through the watched stop file so it still destroys the rental itself.
-	_ = pid
-	return requestStop()
+func lockFile(f *os.File) error {
+	err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return errBusy
+	}
+	return err
 }
+
+// The temporary file is flushed before the rename. Windows does not support fsync on directories.
+func syncDir(string) error { return nil }
+
+func processIdentity(int) string { return "" }

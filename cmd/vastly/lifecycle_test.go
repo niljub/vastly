@@ -1,0 +1,307 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/niljub/vastly/internal/vast"
+	"golang.org/x/crypto/ssh"
+)
+
+// Exercise main and real OS interruption at two separate SSH blocking points.
+func TestCLISilentHandshakeCleanup(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "vastly")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	build := exec.Command("go", "build", "-o", binary, ".")
+	build.Env = append(os.Environ(), "GOPROXY=off")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v\n%s", err, out)
+	}
+
+	if packaged := os.Getenv("VASTLY_TEST_PACKAGED_CLI"); packaged != "" {
+		binary = packaged
+	}
+	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages", "hangup"} {
+		t.Run(stage, func(t *testing.T) { interruptSSH(t, binary, stage) })
+	}
+}
+
+func interruptSSH(t *testing.T, binary, stage string) {
+	t.Helper()
+	if stage == "hangup" && hangup() == nil {
+		t.Skip("Unix signal")
+	}
+	dir := t.TempDir()
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &ssh.ServerConfig{NoClientAuth: true}
+	server.AddHostKey(signer)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	connected := make(chan struct{})
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if stage == "session-open" {
+			transport, channels, requests, err := ssh.NewServerConn(conn, server)
+			if err != nil {
+				return
+			}
+			defer func() { _ = transport.Close() }()
+			go ssh.DiscardRequests(requests)
+			for channel := range channels {
+				if channel.ChannelType() == "session" {
+					// Do not acknowledge or reject the channel. Only closing the
+					// transport will unblock the client's NewSession.
+					close(connected)
+					_ = transport.Wait()
+					return
+				}
+				_ = channel.Reject(ssh.ConnectionFailed, "model still loading")
+			}
+			return
+		}
+		if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+			return
+		}
+		close(connected)
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	const repo = "Qwen/Qwen2.5-Coder-7B-Instruct"
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	const size = 15231299616
+	var mu sync.Mutex
+	var creates, deletes, verified int
+	var active *vast.Instance
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		enc := json.NewEncoder(w)
+		if !strings.HasPrefix(r.URL.Path, "/api/v0/") && r.Header.Get("Authorization") != "" {
+			t.Error("public model request unexpectedly included credentials")
+		}
+		switch r.URL.Path {
+		case "/api/models/" + repo:
+			_, _ = fmt.Fprintf(w, `{"id":%q,"sha":%q,"gated":false}`, repo, sha)
+		case "/api/models/" + repo + "/tree/" + sha:
+			_, _ = fmt.Fprintf(w, `[{"type":"file","path":"model.safetensors","size":%d}]`, size)
+		case "/" + repo + "/raw/" + sha + "/config.json":
+			_, _ = io.WriteString(w, `{"architectures":["Qwen2ForCausalLM"],"num_hidden_layers":28,"num_key_value_heads":4,"num_attention_heads":28,"hidden_size":3584,"max_position_embeddings":32768,"torch_dtype":"bfloat16"}`)
+		case "/" + repo + "/resolve/" + sha + "/model.safetensors":
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", size))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "x")
+		case "/api/v0/bundles/":
+			_ = enc.Encode(vast.SearchResponse{Offers: []vast.Offer{{
+				ID: 7, MachineID: 10, HostID: 11, GPURAM: 49152, GPUTotalRAM: 49152, GPUName: "L40S", NumGPUs: 1,
+				ComputeCap: 890, CUDAMaxGood: 12.4, GPUMemBW: 864, Rentable: true, DiskSpace: 200,
+				CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 800, DPHTotal: 0.42,
+			}}})
+		case "/api/v0/ssh/":
+			_, _ = io.WriteString(w, `{"success":true,"ssh_keys":[]}`)
+		case "/api/v0/asks/7/":
+			creates++
+			var req vast.CreateRequest
+			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Label == "" || strings.Contains(req.Onstart, "synthetic-hf") || req.Env["HF_TOKEN"] != "" || req.Env["HUGGING_FACE_HUB_TOKEN"] != "" {
+				t.Error("invalid public model launch")
+			}
+			active = &vast.Instance{ID: 55, Label: req.Label, ActualStatus: "running", DPHTotal: 0.42, SSHHost: "127.0.0.1", SSHPort: ln.Addr().(*net.TCPAddr).Port}
+			if stage == "accepted-409" {
+				w.WriteHeader(409)
+				_, _ = io.WriteString(w, `{"msg":"offer unavailable"}`)
+				return
+			}
+			if stage == "partial-pages" {
+				active.ActualStatus = "exited"
+			}
+			if strings.HasPrefix(stage, "conflict-") {
+				if stage == "conflict-409" {
+					w.WriteHeader(409)
+				}
+				_, _ = io.WriteString(w, `{"success":false,"new_contract":77,"error":"conflict"}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"success":true,"new_contract":55}`)
+		case "/api/v0/instances/":
+			if stage == "partial-pages" && deletes > 0 {
+				_, _ = io.WriteString(w, `{"instances":[],"has_more":true}`)
+				return
+			}
+			rows := []vast.Instance{}
+			if active != nil {
+				rows = append(rows, *active)
+			} else if deletes > 0 {
+				verified++
+			}
+			_ = enc.Encode(map[string]any{"success": true, "instances": rows})
+		case "/api/v0/instances/55/":
+			if r.Method == http.MethodDelete {
+				deletes++
+				if stage != "partial-pages" {
+					active = nil
+				}
+				_, _ = io.WriteString(w, `{"success":true}`)
+			} else if active == nil {
+				http.NotFound(w, r)
+			} else {
+				_ = enc.Encode(map[string]any{"success": true, "instances": active})
+			}
+		case "/api/v0/instances/request_logs/55/":
+			_, _ = io.WriteString(w, `{"success":false}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cfg := filepath.Join(dir, "config")
+	const original = "KEEP=1\nMODEL=existing\nOPENAI_BASE_URL=existing\nOPENAI_API_KEY=existing\n"
+	envfile := filepath.Join(dir, ".env")
+	if err := os.WriteFile(envfile, []byte("KEEP=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	command := func(args ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, binary, args...)
+		cmd.Dir = dir
+		cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "VASTLY_CONFIG_DIR=" + cfg, "VASTLY_VAST_URL=" + srv.URL, "VASTLY_HF_URL=" + srv.URL, "VAST_API_KEY=synthetic-vast", "HF_TOKEN=synthetic-hf", "VASTLY_SSH_HOST_FINGERPRINT=" + ssh.FingerprintSHA256(signer.PublicKey())}
+		return cmd
+	}
+	up := command("up", "qwen2.5-coder-7b", "--yes", "--timeout", "1m")
+	if strings.HasPrefix(stage, "conflict-") {
+		for _, cmd := range []*exec.Cmd{up, command("down"), command("up", "qwen2.5-coder-7b", "--yes")} {
+			if err := cmd.Run(); err == nil || ctx.Err() != nil {
+				t.Fatalf("expected refusal: %v", err)
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		b, err := os.ReadFile(filepath.Join(cfg, "state.json"))
+		var saved struct {
+			ID    int64 `json:"instance_id"`
+			Label string
+		}
+		if err != nil || json.Unmarshal(b, &saved) != nil || active == nil || saved.ID != 77 || saved.Label != active.Label || creates != 1 || deletes != 0 {
+			t.Fatalf("conflict lost: saved=%d creates=%d deletes=%d", saved.ID, creates, deletes)
+		}
+		return
+	}
+	if stage == "partial-pages" || stage == "accepted-409" {
+		if err := up.Run(); err == nil || ctx.Err() != nil {
+			t.Fatal("expected failed startup")
+		}
+		if stage == "partial-pages" {
+			if err := command("up", "qwen2.5-coder-7b", "--yes").Run(); err == nil {
+				t.Fatal("replacement accepted")
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		_, journalErr := os.Stat(filepath.Join(cfg, "state.json"))
+		if creates != 1 || deletes != 1 {
+			t.Fatalf("creates=%d deletes=%d", creates, deletes)
+		}
+		if stage == "partial-pages" && (journalErr != nil || active == nil) {
+			t.Fatal("lost pending rental")
+		}
+		if stage == "accepted-409" && (!os.IsNotExist(journalErr) || active != nil || verified < 2) {
+			t.Fatal("unverified ambiguous create cleanup")
+		}
+		return
+	}
+	var output bytes.Buffer
+	up.Stdout, up.Stderr = &output, &output
+	if err := up.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- up.Wait()
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("exited before handshake: %v\n%s", err, output.String())
+	case <-connected:
+	case <-ctx.Done():
+		t.Fatal("no SSH connection")
+	}
+	// Another application owns these values. A failed startup did not write
+	// them and must leave them intact even when the rental is gone.
+	if err := os.WriteFile(envfile, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	if runtime.GOOS == "windows" {
+		if out, err := command("down").CombinedOutput(); err != nil {
+			t.Fatalf("down: %v\n%s", err, out)
+		}
+	} else {
+		var sig os.Signal = os.Interrupt
+		if stage == "hangup" {
+			sig = hangup()
+		}
+		if err := up.Process.Signal(sig); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err = <-done
+	if err == nil || ctx.Err() != nil || time.Since(started) > 6*time.Second || strings.Contains(output.String(), "endpoint ready") {
+		t.Fatalf("unexpected shutdown in %s: %v\n%s", time.Since(started), err, output.String())
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("handshake socket still open")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if creates != 1 || deletes != 1 || active != nil || verified < 2 {
+		t.Fatalf("creates=%d deletes=%d active=%t absence checks=%d\n%s", creates, deletes, active != nil, verified, output.String())
+	}
+	if _, err := os.Stat(filepath.Join(cfg, "state.json")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected recovery state: %v", err)
+	}
+	if got, err := os.ReadFile(envfile); err != nil || string(got) != original {
+		t.Fatal("startup failure changed existing .env")
+	}
+}

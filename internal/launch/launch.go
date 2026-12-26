@@ -49,8 +49,12 @@ func Onstart(m catalog.Model, context int, apiKey, hfToken string) string {
 	b.WriteString("python3 -m pip install -q hf_transfer >/dev/null 2>&1 || pip install -q hf_transfer >/dev/null 2>&1 || true\n")
 	if m.Backend == backend.VLLM {
 		parser := backend.ToolParser(m.Architecture, "", m.ToolParser)
-		_, _ = fmt.Fprintf(&b, "vllm serve %s --host %s --port %d --api-key %s --dtype auto --max-model-len %d --enable-auto-tool-choice --tool-call-parser %s --gpu-memory-utilization 0.90\n",
-			shellQuote(m.Repo), host, port, shellQuote(apiKey), context, shellQuote(parser))
+		revision := ""
+		if m.Revision != "" {
+			revision = " --revision " + shellQuote(m.Revision)
+		}
+		_, _ = fmt.Fprintf(&b, "vllm serve %s%s --host %s --port %d --api-key %s --dtype auto --max-model-len %d --enable-auto-tool-choice --tool-call-parser %s --gpu-memory-utilization 0.90\n",
+			shellQuote(m.Repo), revision, host, port, shellQuote(apiKey), context, shellQuote(parser))
 		return b.String()
 	}
 	files := m.Files
@@ -73,8 +77,12 @@ func Onstart(m catalog.Model, context int, apiKey, hfToken string) string {
 	}
 	b.WriteString("  curl -L --fail --retry 3" + curlAuth + " -o \"$dest\" \"$url\"\n")
 	b.WriteString("}\n")
+	revision := m.Revision
+	if revision == "" {
+		revision = "main"
+	}
 	for _, f := range files {
-		url := "https://huggingface.co/" + m.Repo + "/resolve/main/" + f
+		url := "https://huggingface.co/" + m.Repo + "/resolve/" + revision + "/" + f
 		dest := "/models/" + filepathBase(f)
 		_, _ = fmt.Fprintf(&b, "download %s %s\n", shellQuote(url), shellQuote(dest))
 	}
@@ -83,33 +91,47 @@ func Onstart(m catalog.Model, context int, apiKey, hfToken string) string {
 		first = files[0]
 	}
 	_, _ = fmt.Fprintf(&b, "BIN=/app/llama-server\nif [ ! -x \"$BIN\" ]; then BIN=$(command -v llama-server); fi\n")
-	_, _ = fmt.Fprintf(&b, "if [ -f %s ]; then\n", shellQuote("/models/"+filepathBase(first)))
-	_, _ = fmt.Fprintf(&b, "  \"$BIN\" -m %s --jinja --n-gpu-layers 99 --ctx-size %d --host %s --port %d --api-key %s\n",
-		shellQuote("/models/"+filepathBase(first)), context, host, port, shellQuote(apiKey))
-	b.WriteString("else\n")
-	_, _ = fmt.Fprintf(&b, "  \"$BIN\" --hf-repo %s --hf-file %s --jinja --n-gpu-layers 99 --ctx-size %d --host %s --port %d --api-key %s\n",
-		shellQuote(m.Repo), shellQuote(m.HFFile), context, host, port, shellQuote(apiKey))
-	b.WriteString("fi\n")
+	alias := m.Name
+	if alias == "" {
+		alias = m.Repo
+	}
+	_, _ = fmt.Fprintf(&b, "test -s %s\n", shellQuote("/models/"+filepathBase(first)))
+	_, _ = fmt.Fprintf(&b, "\"$BIN\" -m %s --alias %s --jinja --n-gpu-layers 99 --ctx-size %d --host %s --port %d --api-key %s\n",
+		shellQuote("/models/"+filepathBase(first)), shellQuote(alias), context, host, port, shellQuote(apiKey))
 	return b.String()
 }
 
 func watchdogScript() string {
 	return `touch /tmp/vastly-heartbeat
 (
+  if [ -z "${CONTAINER_API_KEY:-}" ] || [ -z "${CONTAINER_ID:-}" ] || ! command -v curl >/dev/null; then
+    echo "vastly watchdog unavailable; verify shutdown manually" >&2
+    exit 1
+  fi
+  url="https://console.vast.ai/api/v0/instances/${CONTAINER_ID}/"
+  export -n CONTAINER_API_KEY
+  status_code() {
+    curl -s --connect-timeout 5 --max-time 15 -X "$1" -H @- -o /dev/null -w '%{http_code}' "$url" <<< "Authorization: Bearer $CONTAINER_API_KEY" || true
+  }
   while true; do
     sleep 30
-    if [ -f /tmp/vastly-heartbeat ]; then
-      now=$(date +%s)
-      mt=$(stat -c %Y /tmp/vastly-heartbeat 2>/dev/null || echo "$now")
-      if [ $((now-mt)) -gt 900 ]; then
-        if [ -n "${CONTAINER_API_KEY:-}" ] && [ -n "${CONTAINER_ID:-}" ]; then
-          curl -fsS -X DELETE -H "Authorization: Bearer $CONTAINER_API_KEY" "https://console.vast.ai/api/v0/instances/${CONTAINER_ID}/" >/dev/null 2>&1 || true
+    now=$(date +%s)
+    mt=$(stat -c %Y /tmp/vastly-heartbeat 2>/dev/null || echo 0)
+    if [ $((now-mt)) -gt 900 ]; then
+      for attempt in 1 2 3; do
+        status_code DELETE >/dev/null
+        if [ "$(status_code GET)" = 404 ]; then
+          exit 0
         fi
-        exit 0
-      fi
+        echo "vastly watchdog could not confirm shutdown (attempt $attempt)" >&2
+        if [ "$attempt" != 3 ]; then sleep 10; fi
+      done
+      echo "vastly watchdog exhausted retries; check the Vast console" >&2
+      exit 1
     fi
   done
 ) &
+unset CONTAINER_API_KEY
 `
 }
 

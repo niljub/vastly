@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/niljub/vastly/internal/config"
@@ -85,7 +84,7 @@ func SaveHostMeasure(machineID, hostID int64, mbps float64) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0o600)
+	return atomicWrite(path, b)
 }
 
 func ClearHosts() error {
@@ -139,16 +138,24 @@ func WritePID() error {
 	if _, err := config.EnsureDir(); err != nil {
 		return err
 	}
-	_ = clearStop()
+	if err := clearStop(); err != nil {
+		return err
+	}
 	path, err := pidPath()
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+	record := strconv.Itoa(os.Getpid())
+	if token := processIdentity(os.Getpid()); token != "" {
+		record += " " + token
+	}
+	return atomicWrite(path, []byte(record+"\n"))
 }
 
 func ClearPID() error {
-	_ = clearStop()
+	if err := clearStop(); err != nil {
+		return err
+	}
 	path, err := pidPath()
 	if err != nil {
 		return err
@@ -158,23 +165,4 @@ func ClearPID() error {
 		return nil
 	}
 	return err
-}
-
-func SignalUp() error {
-	path, err := pidPath()
-	if err != nil {
-		return err
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	if pid <= 0 || pid == os.Getpid() {
-		return nil
-	}
-	return interruptUp(pid)
 }

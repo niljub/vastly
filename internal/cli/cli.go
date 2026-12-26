@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bufio"
+	"context"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"strconv"
@@ -52,12 +54,16 @@ func modelsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			tools, err := catalog.LoadToolIndex()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "warning: cannot load measured tool results: %v\n", err)
+			}
 			for _, m := range all {
 				extra := m.Backend
 				if m.Quant != "" {
 					extra += "  " + m.Quant
 				}
-				fmt.Printf("%-28s %-18s %-12s %s\n", m.Name, extra, catalog.ToolsStatus(m), m.Repo)
+				fmt.Printf("%-28s %-18s %-12s %s\n", m.Name, extra, tools.Status(m), m.Repo)
 			}
 			return nil
 		},
@@ -70,34 +76,39 @@ func modelsAddCmd() *cobra.Command {
 	var quant string
 	var context int
 	var name string
+	var replace bool
 	cmd := &cobra.Command{
 		Use:   "add <huggingface url or id>",
-		Short: "Add a model from Hugging Face",
+		Short: "Pin a public Hugging Face model to its current commit",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return addModel(args[0], name, quant, context)
+			return addModel(cmd.Context(), args[0], name, quant, context, replace)
 		},
 	}
 	cmd.Flags().StringVar(&quant, "quant", "", "GGUF quant tier")
 	cmd.Flags().IntVar(&context, "context", 0, "context length used for VRAM estimate")
 	cmd.Flags().StringVar(&name, "name", "", "local model name")
+	cmd.Flags().BoolVar(&replace, "replace", false, "replace an existing user alias with this pinned model")
 	return cmd
 }
 
-func addModel(input, name, quant string, context int) error {
+func addModel(ctx context.Context, input, name, quant string, context int, replace bool) error {
+	if context < 0 {
+		return fmt.Errorf("--context must be nonnegative")
+	}
+	if name != "" && (!catalog.ValidName(name) || strings.Contains(name, "/")) {
+		return fmt.Errorf("invalid local model name %q", name)
+	}
+
 	repo, err := hf.ParseRepo(input)
 	if err != nil {
 		return err
 	}
-	client := hf.New(config.HFBaseURL(), config.HFToken())
-	info, err := client.Model(repo)
+	snap, err := hf.PublicSnapshot(ctx, repo, "")
 	if err != nil {
 		return err
 	}
-	tree, err := client.Tree(repo)
-	if err != nil {
-		return err
-	}
+	tree, info := snap.Tree, snap.Info
 	hasGGUF := hf.HasGGUF(info, tree)
 	hasST := hf.HasSafetensors(info, tree)
 	be, err := backend.Select(hasGGUF, hasST, "")
@@ -155,80 +166,28 @@ func addModel(input, name, quant string, context int) error {
 		if name == "" {
 			m.Name = catalog.Alias(repo, tier.Name)
 		}
-		m.FileBytes = tier.Bytes
-		m.HFFile = hf.FirstShard(tier.Files)
-		for _, f := range tier.Files {
-			m.Files = append(m.Files, f.Path)
-		}
-		if err := hf.RequireCompleteShards(m.Files); err != nil {
-			return err
-		}
-		if info.GGUF != nil {
-			m.Architecture = info.GGUF.Architecture
-		}
-		meta, err := client.ReadGGUFMeta(repo, m.HFFile)
-		if err != nil {
-			return fmt.Errorf("could not read GGUF metadata for %s: %w", m.HFFile, err)
-		}
-		if meta.Architecture != "" {
-			m.Architecture = meta.Architecture
-		}
-		m.Layers = meta.Layers
-		m.KVHeads = meta.KVHeads
-		m.HeadDim = meta.HeadDim
-		m.MaxContext = meta.MaxContext
-		if m.Layers <= 0 || m.KVHeads <= 0 || m.HeadDim <= 0 {
-			return fmt.Errorf("GGUF metadata for %s is missing layer or head dimensions", m.HFFile)
-		}
-	} else {
-		cfg, err := client.Config(repo)
-		if err != nil {
-			return err
-		}
-		dtype, params := hf.DominantDType(info, cfg)
-		m.DType = dtype
-		m.ParamCount = params
-		if len(cfg.Architectures) > 0 {
-			m.Architecture = cfg.Architectures[0]
-		} else {
-			m.Architecture = cfg.ModelType
-		}
-		m.Layers = cfg.NumHiddenLayers
-		m.KVHeads = hf.KVHeads(cfg)
-		m.HeadDim = hf.HeadDim(cfg)
-		m.MaxContext = cfg.MaxPositionEmbeddings
-		m.ToolParser = backend.ToolParser(m.Architecture, cfg.ModelType, "")
-		var weightBytes int64
-		for _, e := range tree {
-			if strings.HasSuffix(strings.ToLower(e.Path), ".safetensors") {
-				weightBytes += e.Bytes()
-				m.Files = append(m.Files, e.Path)
-			}
-		}
-		if weightBytes > 0 {
-			m.FileBytes = weightBytes
-		} else if info.Safetensors != nil && info.Safetensors.TotalFileSize > 0 {
-			m.FileBytes = info.Safetensors.TotalFileSize
-		}
-		if m.FileBytes <= 0 && m.ParamCount <= 0 {
-			return fmt.Errorf("could not determine weight size for %s", repo)
-		}
-	}
-	if m.MaxContext > 0 && m.DefaultContext > m.MaxContext {
-		m.DefaultContext = m.MaxContext
+	} else if quant != "" {
+		return fmt.Errorf("--quant requires a GGUF tier")
 	}
 	if catalog.ReservedName(m.Name) {
 		return fmt.Errorf("name %q is reserved for a shipped model", m.Name)
 	}
-	if existing, ok := catalog.FindExisting(m.Repo, m.Quant); ok {
+	if existing, ok := catalog.FindExisting(m.Repo, m.Quant); ok && (!replace || !strings.EqualFold(existing.Name, m.Name)) {
 		return fmt.Errorf("model already exists as %s (%s %s)", existing.Name, existing.Repo, existing.Quant)
+	}
+	m, err = snap.Resolve(m, 0, 0)
+	if err != nil {
+		return err
+	}
+	if err := catalog.SaveModel(m, replace); err != nil {
+		return err
 	}
 	if warn := backend.WarnUnsupported(m.Backend, m.Architecture); warn != "" {
 		_, _ = fmt.Fprintf(os.Stderr, "warning: %s\n", warn)
 	}
 	est := session.EstimateVRAM(m, m.DefaultContext)
 	fmt.Printf("added %s  backend=%s  vram≈%d MB\n", m.Name, m.Backend, est.TotalMB)
-	return catalog.Add(m)
+	return nil
 }
 
 func stdinIsTTY() bool {
@@ -289,6 +248,10 @@ func (f offerFlags) filter(backend string, maxPrice float64) vast.Filter {
 	out.MinMemBW = f.minMemBW
 	out.MinReliability = f.minReliability
 	out.MinInetDownMbps = f.minInetDown
+	out.MinRealDownMBps = f.minRealDown
+	if out.MinRealDownMBps == 0 {
+		out.MinRealDownMBps = 30
+	}
 	out.RequireVerified = !f.allowUnverified
 	if f.allowARM {
 		out.CPUArch = ""
@@ -296,6 +259,24 @@ func (f offerFlags) filter(backend string, maxPrice float64) vast.Filter {
 	out.AllowCMP = f.allowCMP
 	out.DatacenterOnly = f.datacenterOnly
 	return out
+}
+
+func (f offerFlags) validate(maxPrice float64, contextLength, disk int) error {
+	if maxPrice <= 0 || math.IsNaN(maxPrice) || math.IsInf(maxPrice, 0) {
+		return fmt.Errorf("--max-price must be a positive, finite hourly rate")
+	}
+	if contextLength < 0 || disk < 0 || f.minComputeCap < 0 {
+		return fmt.Errorf("context, disk and compute capability must be nonnegative")
+	}
+	for _, v := range []float64{f.minInetDown, f.minCUDA, f.minMemBW, f.minReliability, f.minRealDown} {
+		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("host thresholds must be finite and nonnegative")
+		}
+	}
+	if f.minReliability > 1 {
+		return fmt.Errorf("--min-reliability must be at most 1")
+	}
+	return nil
 }
 
 func priceCmd() *cobra.Command {
@@ -310,29 +291,16 @@ func priceCmd() *cobra.Command {
 		Short: "Show the live Vast.ai price range for a model",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := flags.validate(maxPrice, context, disk); err != nil {
+				return err
+			}
 			m, err := catalog.LookupSpec(args[0], quant)
 			if err != nil {
 				return err
 			}
-			if backendOverride != "" {
-				b, err := backend.Normalize(backendOverride)
-				if err != nil {
-					return err
-				}
-				if b != "" {
-					m.Backend = b
-				}
-			}
-			if err := hf.RequireAccess(m.Repo, config.HFToken()); err != nil {
+			m, err = hf.Prepare(cmd.Context(), m, backendOverride, context, disk)
+			if err != nil {
 				return err
-			}
-			if err := hf.RequireCompleteShards(m.Files); err != nil {
-				return err
-			}
-			if len(m.Files) > 0 {
-				if err := hf.VerifyArtifacts(m.Repo, m.Files, config.HFToken()); err != nil {
-					return err
-				}
 			}
 			rt, err := runtime()
 			if err != nil {
@@ -349,13 +317,13 @@ func priceCmd() *cobra.Command {
 			}
 			session.PrintPrice(os.Stdout, m, est, pr, maxPrice, f.DiskGB)
 			if pr.Count == 0 {
-				return fmt.Errorf("no live offers fit this model under $%.2f/hr", maxPrice)
+				return fmt.Errorf("no live offers fit this model under $%g/hr", maxPrice)
 			}
 			return nil
 		},
 	}
 	cmd.Flags().IntVar(&context, "context", 0, "context length for VRAM estimate")
-	cmd.Flags().Float64Var(&maxPrice, "max-price", config.DefaultMaxPrice, "max $/hr including storage")
+	cmd.Flags().Float64Var(&maxPrice, "max-price", config.DefaultMaxPrice, "maximum hourly quote for requested allocation, excluding transfer charges")
 	cmd.Flags().StringVar(&backendOverride, "backend", "", "vllm or llamacpp")
 	cmd.Flags().IntVar(&disk, "disk", 0, "requested disk size in GB (0 = automatic)")
 	cmd.Flags().StringVar(&quant, "quant", "", "quant tier when the argument is a repo with several entries")
@@ -368,6 +336,8 @@ func upCmd() *cobra.Command {
 	var maxPrice float64
 	var backendOverride string
 	var yes bool
+	var replaceID int64
+	var envPath string
 	var timeout time.Duration
 	var flags offerFlags
 	var disk int
@@ -377,12 +347,21 @@ func upCmd() *cobra.Command {
 	var quant string
 	cmd := &cobra.Command{
 		Use:   "up <model>",
-		Short: "Rent a GPU, serve the model, write .env, keep the tunnel open",
+		Short: "Rent a GPU and keep its OpenAI-compatible endpoint open",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := flags.validate(maxPrice, context, disk); err != nil {
+				return err
+			}
 			m, err := catalog.LookupSpec(args[0], quant)
 			if err != nil {
 				return err
+			}
+			if flags.minRealDown <= 0 || timeout <= 0 || pullStall <= 0 || pullTimeout <= 0 {
+				return fmt.Errorf("speed thresholds and timeouts must be positive")
+			}
+			if cmd.Flags().Changed("replace-id") && replaceID <= 0 {
+				return fmt.Errorf("--replace-id must be a positive instance id")
 			}
 			be := m.Backend
 			if backendOverride != "" {
@@ -390,8 +369,8 @@ func upCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				if b != "" {
-					be = b
+				if b != "" && b != be {
+					return fmt.Errorf("backend %s does not match the selected %s artifacts", b, be)
 				}
 			}
 			rt, err := runtime()
@@ -404,8 +383,9 @@ func upCmd() *cobra.Command {
 				MaxPrice:        maxPrice,
 				Backend:         backendOverride,
 				Yes:             yes,
+				ReplaceID:       replaceID,
 				Timeout:         timeout,
-				EnvPath:         ".env",
+				EnvPath:         envPath,
 				Hold:            true,
 				Filter:          flags.filter(be, maxPrice),
 				DiskGB:          disk,
@@ -417,12 +397,14 @@ func upCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().IntVar(&context, "context", 0, "context length")
-	cmd.Flags().Float64Var(&maxPrice, "max-price", config.DefaultMaxPrice, "max $/hr including storage")
+	cmd.Flags().Float64Var(&maxPrice, "max-price", config.DefaultMaxPrice, "maximum hourly quote for requested allocation, excluding transfer charges")
 	cmd.Flags().StringVar(&backendOverride, "backend", "", "vllm or llamacpp")
-	cmd.Flags().BoolVar(&yes, "yes", false, "rent without confirmation")
-	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "give up and destroy if the endpoint is not ready")
+	cmd.Flags().BoolVar(&yes, "yes", false, "authorize initial and retry offers up to --max-price without prompting")
+	cmd.Flags().StringVar(&envPath, "env-file", "", "write settings to this dotenv file (default: private endpoint.env in the Vastly config directory)")
+	cmd.Flags().Int64Var(&replaceID, "replace-id", 0, "destroy this previously recorded instance after verifying it has no active local session")
+	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "overall startup deadline across all attempts")
 	cmd.Flags().IntVar(&disk, "disk", 0, "requested disk size in GB (0 = automatic)")
-	cmd.Flags().Float64Var(&flags.minRealDown, "min-real-down", 30, "minimum measured download speed in MB/s before switching hosts")
+	cmd.Flags().Float64Var(&flags.minRealDown, "min-real-down", 30, "minimum measured MB/s for cached hosts and sustained download windows")
 	cmd.Flags().BoolVar(&verbose, "verbose", false, "show raw image-pull and container status output")
 	cmd.Flags().DurationVar(&pullStall, "pull-stall", 7*time.Minute, "switch hosts if image status stops changing for this long")
 	cmd.Flags().DurationVar(&pullTimeout, "pull-timeout", 12*time.Minute, "switch hosts if the image pull lasts longer than this")
@@ -468,6 +450,7 @@ func statusCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show vastly instances, cost so far, and endpoint",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			rt, err := runtime()
 			if err != nil {
@@ -479,7 +462,7 @@ func statusCmd() *cobra.Command {
 }
 
 func downCmd() *cobra.Command {
-	var all bool
+	var all, yes bool
 	cmd := &cobra.Command{
 		Use:   "down [id]",
 		Short: "Destroy the current vastly instance (or all with --all)",
@@ -497,9 +480,21 @@ func downCmd() *cobra.Command {
 				}
 				id = n
 			}
+			if !yes {
+				rt.ConfirmAll = func(ids []int64) error {
+					fmt.Fprintf(cmd.OutOrStdout(), "destroy all these instances %v? [y/N] ", ids)
+					answer, _ := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+					switch strings.ToLower(strings.TrimSpace(answer)) {
+					case "yes", "y":
+						return nil
+					}
+					return fmt.Errorf("cancelled")
+				}
+			}
 			return rt.DownID(all, id)
 		},
 	}
+	cmd.Flags().BoolVar(&yes, "yes", false, "confirm --all without prompting")
 	cmd.Flags().BoolVar(&all, "all", false, "destroy every instance labeled vastly-*")
 	return cmd
 }
@@ -527,7 +522,7 @@ func gooseCmd() *cobra.Command {
 			c.Stdin = os.Stdin
 			c.Stdout = os.Stdout
 			c.Stderr = os.Stderr
-			c.Env = append(os.Environ(),
+			c.Env = append(gooseEnv(os.Environ()),
 				"GOOSE_PROVIDER=openai",
 				"GOOSE_MODEL="+ep.Model,
 				"OPENAI_API_KEY="+ep.APIKey,
@@ -540,18 +535,22 @@ func gooseCmd() *cobra.Command {
 	}
 }
 
+// Only the session-scoped endpoint key is needed by the local client.
+func gooseEnv(parent []string) []string {
+	env := make([]string, 0, len(parent))
+	for _, pair := range parent {
+		name, _, _ := strings.Cut(pair, "=")
+		switch strings.ToUpper(name) {
+		case "VAST_API_KEY", "VASTAI_API_KEY", "VASTLY_API_KEY", "CONTAINER_API_KEY", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN", "OPENAI_API_KEY", "OPENAI_HOST", "OPENAI_BASE_URL", "OPENAI_BASE_PATH", "GOOSE_MODEL", "GOOSE_PROVIDER":
+			continue
+		}
+		env = append(env, pair)
+	}
+	return env
+}
+
 func loadEndpoint() (envfile.Endpoint, error) {
-	if ep, err := envfile.Read(".env"); err == nil {
-		return ep, nil
-	}
-	st, err := session.Load()
-	if err != nil {
-		return envfile.Endpoint{}, err
-	}
-	if st == nil || st.BaseURL == "" {
-		return envfile.Endpoint{}, fmt.Errorf("no endpoint found; run vastly up first")
-	}
-	return envfile.Endpoint{BaseURL: st.BaseURL, APIKey: st.APIKey, Model: st.Model}, nil
+	return session.CurrentEndpoint()
 }
 
 func redactCLI(s string) string {

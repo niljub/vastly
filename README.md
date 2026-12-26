@@ -1,85 +1,134 @@
 # vastly
 
-Rent a Vast.ai GPU, serve a model, and get one OpenAI-compatible endpoint.
+Vastly rents a GPU on Vast.ai, starts an OpenAI-compatible model server and
+connects it to a local port over SSH. **Rentals cost money from creation,
+including time spent downloading, starting and cleaning up.**
 
-You pick a model. vastly estimates VRAM, shows the live price range, rents only after you confirm, and writes `.env` (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL`).
+## Install and try it
 
-## Install
-
-Download a release binary for your OS from [GitHub Releases](https://github.com/niljub/vastly/releases), or install a tagged version:
-
-```bash
-go install github.com/niljub/vastly/cmd/vastly@v1.0.0
-```
-
-Release builds report the tag as the version. `go install` of a tag reports that module version.
-
-## Quickstart
+Build this candidate from the repository root with Go 1.26.12.
 
 ```bash
-export VAST_API_KEY=...          # or put the key in ~/.config/vastai/vast_api_key
-vastly models
-vastly price qwen4-35b-abliterated
-vastly up qwen4-35b-abliterated
+go build -o vastly ./cmd/vastly
+./vastly --version
+./vastly models
 ```
 
-`up` keeps the SSH tunnel in the foreground. In another terminal:
+On Windows, build with `go build -o vastly.exe ./cmd/vastly` and run
+`.\vastly.exe`. For a published version, choose a matching
+[release](https://github.com/niljub/vastly/releases) or install its exact tag
+with `go install github.com/niljub/vastly/cmd/vastly@TAG`. Replace `TAG` with
+an existing version including the leading `v`. Check `vastly --version`.
+
+Set `VAST_API_KEY` privately or use the Vast CLI key file at
+`~/.config/vastai/vast_api_key`. Use the same account and local configuration in both terminals.
 
 ```bash
-set -a && source .env && set +a
-# any OpenAI-compatible client, or:
-vastly goose
+./vastly price qwen2.5-coder-7b --max-price 0.80
+./vastly up qwen2.5-coder-7b --max-price 0.80
 ```
 
-Ctrl-C during `up`, or `vastly down`, destroys the instance.
+`price` checks live offers without renting. Review the specific offer in
+`up` before confirming. Leave that terminal open. Once the endpoint is ready,
+use a client that reads `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `MODEL` from
+the private `endpoint.env` in your Vastly configuration directory. The CLI
+prints its path. For a project dotenv file, explicitly add `--env-file .env`
+to `up`. With goose installed, run `./vastly goose` in a second terminal.
+It requires an active Vastly session. It excludes provider and model-host keys
+from the child environment and leaves client configuration untouched.
 
-## Commands
+Press **Ctrl-C** in the first terminal or run `./vastly down` in the second.
+Check `./vastly status` and confirm teardown in the Vast console if uncertain.
 
-| Command | What it does |
-| --- | --- |
-| `vastly models` | List shipped defaults and models you added |
-| `vastly models add <hf url or id> [--quant TIER] [--context N]` | Read the Hugging Face API and save a model |
-| `vastly price <model>` | Live cheapest / typical / fastest $/hr, offer count, and download ETA |
-| `vastly up <model> [--context N] [--max-price X] [--disk GB] [--backend vllm\|llamacpp] [--yes] [--verbose] [--pull-stall D] [--pull-timeout D]` | Confirm, rent, wait for `/v1/models`, write `.env` |
-| `vastly status` | Instances, cost so far, endpoint |
-| `vastly down [--all]` | Stop a running `up`, destroy, and verify |
-| `vastly hosts` / `vastly hosts clear` | Show or forget measured host download speeds |
-| `vastly goose` | Launch goose with env vars only |
+## Choosing a model and host
 
-Shipped defaults:
+- The shipped catalog includes `qwen4-35b-abliterated` (llama.cpp, GGUF
+  `UD-Q4_K_XL`) and `qwen2.5-coder-7b` / `qwen2.5-coder-32b` (vLLM, safetensors).
+  `vastly models add ORG/REPO --name ALIAS` pins a public Hugging Face commit.
+  Use `--quant TIER` for GGUF and `--replace` to replace a user alias.
+  Shipped names are reserved. Exact repository IDs take precedence over aliases.
+  Specify the quant when a repository has multiple entries.
+- `price` and `up` resolve a commit and check the config or GGUF metadata,
+  selected shard set, lengths and read access. Gated and private models are
+  unsupported. The CLI does not forward your HF token to a rental. Preflight
+  cannot guarantee the entire download or that the runtime image will load it.
+- `--backend` must match the selected artifacts. Weights, context-dependent
+  KV cache and runtime headroom must fit on one GPU, using 90% of device memory
+  for vLLM. `--disk` must cover the weights plus 20 GB for llama.cpp or 40 GB
+  for vLLM, with a 32 GB minimum. Use `--context` to adjust the context length.
+- Default filters require verified amd64 hosts with reliability ≥ 0.98, CUDA ≥ 12,
+  GPU bandwidth ≥ 400 GB/s, compute capability ≥ 7.0 (7.5 for vLLM) and advertised
+  download ≥ 200 Mb/s. CMP cards are excluded. `--datacenter-only` selects DC hosts.
+  See `vastly up --help` for overrides.
+- `--min-inet-down` filters advertised Mb/s. Download ETAs use cached measurements
+  or estimates based on host type and GPU bandwidth. `--min-real-down` defaults to
+  30 MB/s for cached measurements and sustained slow downloads. After a
+  two-minute grace period, three slow windows or a projected wait above
+  25 minutes can trigger a retry. Downloads at least 70% complete or within
+  three minutes of completion are allowed to continue. Use `vastly hosts` to inspect the seven-day
+  cache and `vastly hosts clear` to reset it.
 
-- `qwen4-35b-abliterated` — `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` tier `UD-Q4_K_XL` (llama.cpp)
-- `qwen2.5-coder-32b` — `Qwen/Qwen2.5-Coder-32B-Instruct` (vLLM, hermes)
-- `qwen2.5-coder-7b` — `Qwen/Qwen2.5-Coder-7B-Instruct` (vLLM, hermes)
+## Costs and startup
 
-GGUF repos use the official `ghcr.io/ggml-org/llama.cpp:server-cuda` image. Safetensors repos use `vllm/vllm-openai`. Gated models need `HF_TOKEN`.
+`--max-price` defaults to **$1.20/hour** and must be finite and positive.
+Vastly requests a quote for the specified storage allocation. Review transfer,
+storage and other provider charges separately. The cap controls the hourly
+rental rate. It cannot limit total spend or prevent charges before an unexpected
+rate is detected. Vastly checks the reported rate after creation and attempts
+cleanup if it is missing or exceeds the individual quote. Every 30 seconds,
+it refreshes the heartbeat and checks the running contract. Failed checks
+can end a session. `status` reports estimates. Check provider
+billing for actual charges.
 
-`vastly models` includes a tools column: `ok`, `unreliable`, or `unknown`. After `up`, vastly runs a `tool_choice=auto` probe and stores the result in `tools.json`. A measured value overrides the shipped default. `unreliable` means auto mode often writes the call as text (`tool_calls` is null), so clients such as goose may print the command instead of running it. Prefer a model marked `ok` for tool use.
+Interactive retries require confirmation. **`up --yes` authorizes the initial
+offer and retries up to the cap**. Up to three hosts may be tried. The default
+startup budget is `--timeout 30m` across attempts, including confirmation,
+with `--pull-stall 7m` and `--pull-timeout 12m`
+for image pulls. Cleanup has a separate time budget. A ready session keeps
+running, and billing continues until the provider ends the rental.
 
-## Cost and safety
+Readiness requires the expected model in authenticated `/v1/models` and a
+nonempty assistant reply from `/v1/chat/completions`. The tools column reports
+automatic tool-call reliability separately. A model marked `unreliable` may
+print a command instead of calling a tool.
 
-- Default `--max-price` is **$1.20/hr**, including storage. Nothing is rented above that cap.
-- `up` ranks offers by price and host quality. Advertised `inet_down` is not trusted. Datacenter hosts are marked `DC` in `price` output. Use `--datacenter-only` to consider only datacenter hosts.
-- During download, vastly measures allocated bytes under `/models` and the Hugging Face / llama.cpp caches, including GGUF shards and `*.incomplete` blobs. Progress uses a high-water mark so temporary dips from renamed or merged files do not look like lost bytes. Speed is judged only after about 120 seconds of download, on a 90-second sliding window, and the host is switched only if the rate stays below `--min-real-down` (default 30 MB/s) for several consecutive windows. A host is kept if the download is already about 70% done or the remaining ETA is under a few minutes. Slow or stalled hosts are remembered for 7 days in `hosts.json`. Up to 3 hosts are tried.
-- Image pull shows one collapsed status line. Apt, dpkg, and Docker build noise is hidden unless `--verbose` is set or startup fails. If image status stops changing for `--pull-stall` (default 7m) or the pull lasts longer than `--pull-timeout` (default 12m), vastly destroys the instance, remembers the host, and tries the next offer.
-- Price ETAs are conservative and host-specific (remembered speed, datacenter flag, GPU memory bandwidth). They do not trust advertised `inet_down`.
-- If the local `up` process dies, `vastly status` warns that an instance may be orphaned. The instance also shuts itself down after about 15 minutes without a tunnel heartbeat, when Vast provides `CONTAINER_API_KEY` and `CONTAINER_ID`.
-- Default host filters: verified, amd64, reliability ≥ 0.98, compute capability ≥ 7.0 (7.5 for vLLM), CUDA ≥ 12, GPU memory bandwidth ≥ 400 GB/s, download ≥ 200 Mb/s, no CMP mining cards. Override with `--min-compute-cap`, `--min-cuda`, `--min-mem-bw`, `--min-reliability`, `--min-inet-down`, `--allow-unverified`, `--allow-arm`, `--allow-cmp`.
-- Disk size is model bytes plus headroom (20 GB llama.cpp, 40 GB vLLM) so the container image and download temp files fit. Override with `--disk`. Offers are filtered by `disk_space`.
-- Model downloads use multiple connections when `aria2c` or `hf_transfer` is available, and fall back to a single stream.
-- Any failure, timeout, or Ctrl-C during `up` destroys the instance. Instances are labeled `vastly-<id>` so `down --all` can find them. `No space left on device` fails fast and suggests a larger `--disk`.
-- The model server gets a random per-instance API key. The port stays on the remote localhost and is reached only through an SSH tunnel.
-- vastly never writes client config files. Connectors pass environment variables only.
-- The Vast API key is never logged.
+## Recovery and configuration
 
-## Security scans
+- One foreground session owns a lock in the user configuration directory.
+  Keep `VASTLY_CONFIG_DIR` consistent if you override it. A second `up` cannot
+  take over a running session. After a crash, inspect `vastly status` first.
+  `up MODEL --replace-id ID` explicitly authorizes deletion of a verified
+  recorded instance with no live local owner. **Deletion happens before you
+  confirm the next offer.** Declining that offer cannot restore the old instance.
+- An interrupted create or unverified deletion can leave a billable instance.
+  Keep `state.json` and `cleanup.json`. Restore the original account credentials,
+  inspect the recorded ID or label in the console, and retry `vastly down`.
+  Use `vastly down ID` to recover an individual target independently. Never
+  delete recovery files to force a new rental.
+- `vastly down --all` can affect **every matching Vastly instance on the
+  account**, including other projects. Review the targets before confirming.
+  `down --all --yes` skips that prompt.
+- Vastly records the absolute path of the selected file (ending in `.env`). Existing endpoint keys block startup.
+  After verified teardown it removes only an unchanged, unambiguous set of its
+  three assignments. Resolve edited or duplicate keys manually. Keep `.env`,
+  configuration files and logs private and out of version control.
+- The endpoint uses a per-session key and a loopback SSH tunnel. Set
+  `VASTLY_SSH_HOST_FINGERPRINT` to an independently verified OpenSSH SHA256
+  fingerprint to check the host key. Without it, SSH host identity is unverified.
+- The container watchdog attempts shutdown after about 15 minutes without a
+  heartbeat. It requires container-scoped provider credentials, curl and network access.
+  Always verify shutdown independently if the local process dies.
 
-Supported build toolchain is Go 1.26. CI runs `govulncheck ./...` on source and fails on reachable findings.
+## Release checks
 
-`govulncheck` on an unstripped binary uses symbol information and can report zero affected symbols when the vulnerable package is not linked into a called path. A stripped release binary (`-ldflags "-s -w"`) has no symbol table, so the same scan falls back to module-level reporting and may flag an advisory such as `GO-2026-5932` even when the unstripped build shows no affected symbols. Treat a stripped-binary module finding as needing review against the unstripped scan and source scan. It is not by itself proof of an exploitable path.
-
-Price ranking uses the conservative host estimate documented above. `--min-inet-down` filters offers before ranking. `--min-real-down` applies only while `up` measures a download.
+CI covers Linux tests, native Windows and macOS smoke tests, and Linux,
+macOS and Windows builds for amd64 and arm64. Packaging compares two builds
+and checks a local module installation. A release tag creates a draft after
+CI, with SHA-256 checksums, notices and attestations. Before publishing,
+verify the public install, native lifecycle and rollback, and review source
+and unstripped binary dependency reports. See [CONTRIBUTING.md](CONTRIBUTING.md)
+for the verification commands and remaining release gates.
 
 ## License
 
-MIT
+MIT. See [third-party notices](THIRD_PARTY_NOTICES).

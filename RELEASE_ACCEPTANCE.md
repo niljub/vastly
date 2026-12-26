@@ -1,0 +1,198 @@
+# Release acceptance for PR #21
+
+Baseline `6edee070527dc88783f6aaafc4da10f453c73207`. Release blocked. Run all package tests under the race detector and exercise the packaged CLI after each lifecycle change. Preserve create counts, delete targets, surviving provider rows and journal contents in fixture assertions.
+
+A pending create permits no replacement. A known ID and the unique lease label must agree before deletion. Only authoritative teardown clears recovery state. Explicit null provisioning status must stay distinct from an omitted or malformed field. Pin runtime image identities and test the launch payload.
+
+Sources include [Claude’s findings](https://github.com/niljub/vastly/pull/21#issuecomment-8101395539), [CI](https://github.com/niljub/vastly/actions/runs/51966823630), the packaged CLI review and the [provider schema](https://github.com/vast-ai/docs/blob/main/api-reference/openapi.yaml).
+
+## [#2](https://github.com/niljub/vastly/issues/2) P0: Make rental cancellation and interruption recovery-safe
+
+Baseline status — partial. Regression fixture — internal/session/p0_test.go: delayed create and interrupted replacement.
+
+- [ ] Register one cancellation owner before any create; persist unique account/lease label before request and contract ID as soon as known.
+- [ ] Use iterative retries and one bounded cleanup path; reconcile ambiguous creates by label.
+- [ ] At each interrupt/timeout/restart point, guarantee confirmed absence or a durable unresolved record and nonzero exit; no second create while unresolved.
+- [ ] Add deterministic local provider tests for interrupt before response, during replacement, during serving and restart; repeat under race detector.
+
+## [#3](https://github.com/niljub/vastly/issues/3) P0: Require authoritative instance deletion verification
+
+Baseline status — partial. Regression fixture — internal/vast/recovery_contract_test.go: partial inventories; internal/session/p0_test.go: verification unavailable.
+
+- [ ] Validate provider response envelopes and IDs; only authoritative absence is success.
+- [ ] Distinguish rejected/unknown/transient verification from absence; bounded retries and clear unresolved ID.
+- [ ] Retain recovery state and return nonzero until deletion is verified; do not print success prematurely.
+- [ ] Add fixtures for 200 failure envelope, 403, 503, malformed/missing status, still present, genuine 404.
+
+## [#4](https://github.com/niljub/vastly/issues/4) P0: Block replacement rentals while create or cleanup is unresolved
+
+Baseline status — regressed (overlapping rentals). Regression fixture — internal/vast/recovery_contract_test.go: ambiguous 409 and no_such_ask 404/410.
+
+- [ ] Treat missing/ambiguous create ID as potentially active, reconcile uniquely labeled provider inventory and persist recovery record.
+- [ ] No replacement create before confirmed absence of the prior rental; only retry definitive offer-specific refusals.
+- [ ] Honor provider rate limits; use a single bounded attempt/deadline policy.
+- [ ] Fixtures prove no duplicate create on unresolved cleanup, timeout, malformed success, 429 or lost response.
+
+## [#5](https://github.com/niljub/vastly/issues/5) P1: Enforce exact hourly cost and consent across initial and fallback offers
+
+Baseline status — partial. Regression fixture — internal/session/consent_test.go: fallback quotes and actual rate.
+
+- [ ] Quote exact allocation, validate all cost fields and reject invalid/nonfinite/negative caps before side effects.
+- [ ] Bind consent to offer, requested allocation and rate; explicit fallback budget or renewed consent required for higher price.
+- [ ] Reconcile actual rate immediately, verify removal if outside consent; distinguish quote, actual rate and separately billed transfer/storage.
+- [ ] Tests cover fallback, cap=0, cap exceeded, quote/actual discrepancy, decline and rate limits.
+
+## [#6](https://github.com/niljub/vastly/issues/6) P1: Reject ambiguous down targets and isolate concurrent session ownership
+
+Baseline status — partial. Regression fixture — internal/session/p0_test.go: explicit ID and shared owner; conflicting create ID still open.
+
+- [ ] Reject unsupported arguments or implement a documented explicit ID selector with verified account, exact label and contract identity before any signal/delete.
+- [ ] Lock single-session state before side effects or use independent atomic journal records keyed by owner and lease; prevent cross-session overwrites/PID reuse errors.
+- [ ] Validate inventory; preview broad `--all` targets and report every independently attempted unresolved ID, preserving recovery state.
+- [ ] Tests for wrong ID, unrelated labels/PIDs, shared directory, concurrent down, corrupt state and malformed inventory with zero unintended deletes.
+
+## [#7](https://github.com/niljub/vastly/issues/7) P1: Validate model artifact sizes, backend compatibility and GPU fit before renting
+
+Baseline status — partial. Regression fixture — internal/vast/price_test.go and internal/vram/vram_test.go: per-device fit.
+
+- [ ] Build a validated, versioned manifest shared by pricing and launch; require complete sizes, conservative KV/runtime headroom and supported backend/artifact combination.
+- [ ] Validate per-device memory, sharding, rentability, positive IDs and capacity fields before offering or creating a rental.
+- [ ] Reject unknown, incompatible, overflow or insufficient fits with reason; neither small-GPU regression reaches consent.
+- [ ] Test shipped model/backend combinations, missing config, utilization headroom, multiple GPUs and sparse provider rows.
+
+## [#8](https://github.com/niljub/vastly/issues/8) P1: Resolve complete model shards and gated access before a paid rental
+
+Baseline status — partial. Regression fixture — internal/hf/prepare_test.go: pinned artifact access and missing shards.
+
+- [ ] Follow trusted pagination, require complete ordered shard family, immutable artifact revisions and access validation before offer search/rental.
+- [ ] Distinguish access failures from optional metadata; support gated downloads with appropriately scoped temporary credentials or reject them clearly before renting.
+- [ ] Test missing shards, pagination, gated and public artifacts, redirects, authorization failure and access loss without real keys.
+
+## [#9](https://github.com/niljub/vastly/issues/9) P1: Isolate provider and model credentials from unrelated processes
+
+Baseline status — partial. Regression fixture — internal/vast/inventory_test.go: synthetic diagnostic secrets.
+
+- [ ] Define least-privilege credential boundaries for launch, model access and connectors; do not forward provider credentials to unrelated processes by default.
+- [ ] Do not send model-host credentials for public artifacts; use scoped temporary credentials and explicit lifecycle for gated access.
+- [ ] Protect credential files, avoid secret-bearing diagnostics and redact all provider error/output paths; default to private storage.
+- [ ] Negative tests verify synthetic credential canaries never reach unauthorized payloads, child environments, output or files.
+
+## [#10](https://github.com/niljub/vastly/issues/10) P1: Authenticate SSH host identity and bound handshake/session deadlines
+
+Baseline status — partial. Regression fixture — internal/sshx/sshx_test.go: channel-open cancellation and bounded output.
+
+- [ ] Validate expected host key or verified fingerprint using a trusted control channel; reject mismatch before any model credential is transmitted.
+- [ ] Apply cancellation/deadlines to connect, handshake, channel open and command execution; bound command output.
+- [ ] Test silent peer, mismatched key, expired deadline, failed channel and cleanup; retain local loopback-only tunnel binding.
+
+## [#11](https://github.com/niljub/vastly/issues/11) P1: Fix direct-mode port mapping, transport security and lease lifetime
+
+Baseline status — fixed on tested paths. Regression fixture — CLI replay direct: removed flag refused before provider contact.
+
+- [ ] Resolve actual provider port mapping and capacity, validate expected endpoint identity and authenticated transport before connecting.
+- [ ] Reject missing mappings and ambiguous endpoints; avoid direct mode by default until proven safe.
+- [ ] Define direct session lifetime/heartbeat/cleanup semantics and test them. If disabled for 1.0, update help/README and explicitly reject direct mode before rental.
+
+## [#12](https://github.com/niljub/vastly/issues/12) P1: Prove model endpoint readiness with authenticated completion and tool validation
+
+Baseline status — partial. Regression fixture — internal/session/health_test.go: discovery and completion validation.
+
+- [ ] Parse response JSON, verify expected model ID/explicit alias and a valid authenticated completion using exported MODEL before publishing endpoint.
+- [ ] Treat warmup failure as bounded actionable failure with verified cleanup, not tool unreliability alone.
+- [ ] Track optional tool capability separately; validate tool name and structured arguments; distinguish transport failure from unsupported.
+- [ ] Tests for empty model list, all completion failures, wrong model, malformed JSON, invalid tool arguments and successful control.
+
+## [#13](https://github.com/niljub/vastly/issues/13) P1: Preserve unrelated dotenv data and atomically manage endpoint configuration
+
+Baseline status — partial. Regression fixture — internal/envfile/owned_test.go: conflicting fields and ownership.
+
+- [ ] Prefer a dedicated private endpoint file; otherwise obtain explicit consent, preserve unrelated bytes, surface all read errors, and safely encode values.
+- [ ] Restrict permissions and atomically replace; avoid unsafe/symlink paths, preserve previous data on failure/interruption.
+- [ ] Validate freshness; only remove endpoint fields belonging to the ended session.
+- [ ] Test long lines, duplicate fields, spaces/quotes, corrupt/unreadable files, permission changes, concurrent writes, symlinks, stale endpoints and rollback.
+
+## [#14](https://github.com/niljub/vastly/issues/14) P1: Make watchdog leases, tunnel loss and startup recovery observable
+
+Baseline status — partial. Regression fixture — internal/launch/launch_test.go: TestWatchdogLease.
+
+- [ ] Explicit lease state and heartbeat contract per supported mode; bound retry, verify cleanup, persist unresolved records and surface warnings.
+- [ ] Monitor tunnel loss, missed heartbeat and startup/crash recovery without assuming the remote watchdog always runs.
+- [ ] Fake-clock tests for expired and healthy leases, failed callback, interrupted startup, unavailable watchdog and reattachment/restart; do not perform live rental tests without separate authorization.
+
+## [#15](https://github.com/niljub/vastly/issues/15) P1: Upgrade supported Go and dependencies; gate release on vulnerability checks
+
+Baseline status — partial. Regression fixture — CI test and cross-compile jobs: lint, race and advisory checks.
+
+- [ ] Choose supported pinned Go and patched dependencies; review compatibility and module checksums.
+- [ ] Run `go test -race`, vet, lint, source and binary vulnerability checks, six cross-target builds, and review scanner findings before release.
+- [ ] Add required CI release gate and document supported Go version; do not equate advisory counts with proof of exploitability.
+
+## [#16](https://github.com/niljub/vastly/issues/16) P1: Gate v1.0 packaging, fresh installation and reproducible releases
+
+Baseline status — partial. Regression fixture —  .github/scripts/check-packages.sh: independent builds and versioned install.
+
+- [ ] Review/merge a verified implementation before tagging; fresh install and binary report exact version.
+- [ ] Include applicable third-party license/runtime notices; produce provenance and authenticated checksums.
+- [ ] Pin release tools/actions/runtime images/artifact revisions; normalize build paths with trimpath and archive metadata; compare artifacts from two clean paths.
+- [ ] Require CI, vulnerability review, user-facing installation and all P0/P1 acceptance gates. Verify native Windows/macOS lifecycle or explicitly limit supported release targets; exercise upgrade/config recovery and rollback.
+
+## [#17](https://github.com/niljub/vastly/issues/17) P2: Tighten catalog alias identity, host-ranking estimates and command performance
+
+Baseline status — partial. Regression fixture — internal/catalog/tools_test.go and catalog_test.go: lookup and indexing.
+
+- [ ] Reserve shipped names, use exact tier/quant identity, explicitly confirm replacement and only report success after save.
+- [ ] Align measured speed, cached filtering, host-specific ETA and timeout/deadline semantics; warn before charging, cap log retries and preserve successful samples.
+- [ ] Correct median/fastest datacenter labels; load tool records once and measure regression on a large synthetic catalog.
+- [ ] Add fixtures for BF16/F16, split/flat tier, duplicate alias, hidden timeout/speed thresholds and performance.
+
+## [#18](https://github.com/niljub/vastly/issues/18) P0 regression: Ctrl-C during a silent SSH handshake blocks cleanup
+
+Baseline status — fixed on tested paths. Regression fixture — cmd/vastly/lifecycle_test.go: TestCLISilentHandshakeCleanup.
+
+- [ ] A canceled or expired handshake unblocks promptly and closes the underlying connection.
+- [ ] Every interrupt path has a single cleanup owner and either verified deletion or a durable unresolved rental record.
+- [ ] No replacement rental while cleanup is unresolved.
+- [ ] Reproduce silent peer, Ctrl-C during handshake, deadline, and cleanup under the race detector and packaged CLI; verify bounded exit and no forgotten mock contract.
+
+## [#19](https://github.com/niljub/vastly/issues/19) P0: Reject malformed direct endpoint addresses without panicking after rental
+
+Baseline status — fixed on tested paths. Regression fixture — CLI replay normal and direct: loopback endpoint and removed direct flag.
+
+- [ ] Validate and safely construct endpoint URLs/addresses before use; return a typed error for invalid address or mapping, never panic.
+- [ ] If the provider accepted a rental before validation can complete, run bounded authoritative cleanup or retain a durable unresolved record and return a nonzero exit.
+- [ ] Do not advertise readiness, write endpoint credentials, or issue a replacement create on invalid or unresolved endpoint.
+- [ ] Add synthetic malformed/empty/invalid-address and mapped-port cases, including packaged CLI and interrupt/control cases. Retest both cleanup and durable recovery.
+
+## Final gates
+
+- [ ] Complete CLI replay and full race, vet, lint and build suite on final head.
+- [ ] Green CI including native Windows and macOS and archive reproducibility under different permissions.
+- [ ] Independent review after automated gates pass. Public tagged install, actual GPU behavior and provider billing remain separately unverified.
+
+## First recovery batch
+
+TestRecoveryContract in internal/vast/recovery_contract_test.go failed on the baseline and passed after correcting ambiguous 409 handling, explicit 404/410 no_such_ask, six incomplete inventory envelopes and explicit null provisioning. The full race suite, vet and build passed. The subsequent recovery checkpoint below records the packaged replay and conflicting-ID fix.
+
+## Additional recovery and release cases
+
+- Passed at package level in TestRecoveryContract: explicit null provisioning, omitted or malformed status (companion inventory tests), definitive no_such_ask versus ambiguous 409, and partial inventories.
+- Passed through compiled CLI: conflict-200 and conflict-409 in cmd/vastly/lifecycle_test.go retain the returned ID across down and a second up. Assert zero DELETEs, one create, nonzero exit and retained recovery after restart.
+- Passed for previously ready contracts in TestRecoveryAfterOwnerExit; pre-readiness cases retain conservative recovery. Require complete inventory and authoritative detail absence.
+- Passed: recycled PID on Linux with a recorded start tick, initial inventory 502 followed by success, and SIGHUP during a silent SSH handshake. Legacy PID-only records retain their original guard.
+- Implemented: one bounded retry for a failed heartbeat on a live tunnel or a transient API check. TestRunningLeaseTransientChecks verifies provider retry and immediate refusal on identity and price errors.
+- Passed: TestReasoningWarmupNeedsFinalAnswer validates the larger retry budget and final text requirement.
+- Open: pin runtime image digests, clear QF1001, run native CI and verify six archive pairs across different umasks.
+
+## Recovery and interruption checkpoint
+
+- TestRecoveryAfterOwnerExit covers a formerly ready, known contract, a recycled Linux PID with a different start tick, a transient initial inventory 502, a detail 404 and repeated complete inventories. Legacy PID-only records retain their conservative guard. Label-only records still block replacement.
+- The CLI suite exercises accepted-409 and partial-pages as well as both conflicting-ID envelopes, a silent handshake and a stalled session open. VASTLY_TEST_PACKAGED_CLI selects the archive binary for the same fixtures.
+- Unix handles SIGHUP through the existing cancellation owner. The hangup fixture verifies the real signal terminates the CLI and confirms deletion.
+
+## Readiness and packaged evidence
+
+At the recovery checkpoint all six lifecycle cases passed against the Linux amd64 binary extracted from a GoReleaser snapshot. This included accepted-409, partial-pages, conflict-200, conflict-409 and both positive SSH interruption controls. TestReasoningWarmupNeedsFinalAnswer failed with a 64-token-only probe. The probe now makes one bounded retry for a reasoning-only response and still requires final assistant text. Full race, vet and build checks passed. The redirect predicate flagged by QF1001 was simplified; hosted CI remains the lint gate.
+
+## Distribution evidence
+
+The two-build comparison failed under umasks 022 and 077 before archive modes were normalized. All six archive pairs matched afterward. The isolated tagged-module install and version comparison also passed. Public tagged installation, native CI, verified runtime image digests and final hosted checks remain open.

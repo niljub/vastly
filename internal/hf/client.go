@@ -1,6 +1,7 @@
 package hf
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,8 @@ import (
 )
 
 type Client struct {
+	ctx        context.Context
+	revision   string
 	BaseURL    string
 	Token      string
 	HTTPClient *http.Client
@@ -19,8 +22,10 @@ type Client struct {
 
 func New(baseURL, token string) *Client {
 	return &Client{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		Token:   token,
+		ctx:      context.Background(),
+		revision: "main",
+		BaseURL:  strings.TrimRight(baseURL, "/"),
+		Token:    token,
 		HTTPClient: &http.Client{
 			Timeout: 60 * time.Second,
 		},
@@ -28,6 +33,7 @@ func New(baseURL, token string) *Client {
 }
 
 type ModelInfo struct {
+	SHA         string           `json:"sha"`
 	ID          string           `json:"id"`
 	Gated       any              `json:"gated"`
 	Private     bool             `json:"private"`
@@ -90,9 +96,9 @@ func ParseRepo(input string) (string, error) {
 	if s == "" {
 		return "", fmt.Errorf("empty model id")
 	}
-	if strings.Contains(s, "huggingface.co/") {
+	if strings.Contains(s, "://") {
 		u, err := url.Parse(s)
-		if err != nil {
+		if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "huggingface.co") || u.User != nil {
 			return "", fmt.Errorf("invalid huggingface url")
 		}
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
@@ -112,19 +118,28 @@ func ParseRepo(input string) (string, error) {
 
 func (c *Client) Model(repo string) (*ModelInfo, error) {
 	var info ModelInfo
-	if err := c.getJSON("/api/models/"+repo, &info); err != nil {
+	path := "/api/models/" + repo
+	if c.revision != "main" {
+		path += "/revision/" + c.revision
+	}
+	if err := c.getJSON(path, &info); err != nil {
 		return nil, err
 	}
-	if info.ID == "" {
-		info.ID = repo
+	if !strings.EqualFold(info.ID, repo) {
+		return nil, fmt.Errorf("unexpected or missing model identity for %s", repo)
 	}
 	return &info, nil
 }
 
 func (c *Client) Tree(repo string) ([]TreeEntry, error) {
-	next := c.BaseURL + "/api/models/" + repo + "/tree/main?recursive=true"
+	next := c.BaseURL + "/api/models/" + repo + "/tree/" + c.revision + "?recursive=true"
 	var all []TreeEntry
+	seen := map[string]bool{}
 	for next != "" {
+		if seen[next] || len(seen) >= 1000 {
+			return nil, fmt.Errorf("invalid or excessive pagination for %s", repo)
+		}
+		seen[next] = true
 		body, link, err := c.getURL(next)
 		if err != nil {
 			return nil, err
@@ -134,7 +149,10 @@ func (c *Client) Tree(repo string) ([]TreeEntry, error) {
 			return nil, fmt.Errorf("decode huggingface response: %w", err)
 		}
 		all = append(all, page...)
-		next = nextLink(link, c.BaseURL)
+		next, err = nextLink(link, next)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return all, nil
 }
@@ -192,7 +210,7 @@ func configHFBase() string {
 
 func (c *Client) Config(repo string) (*ConfigJSON, error) {
 	var cfg ConfigJSON
-	if err := c.getJSON("/"+repo+"/raw/main/config.json", &cfg); err != nil {
+	if err := c.getJSON("/"+repo+"/raw/"+c.revision+"/config.json", &cfg); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
@@ -225,7 +243,7 @@ func (c *Client) getURL(rawURL string) ([]byte, string, error) {
 }
 
 func (c *Client) getURLExtra(rawURL string, extra http.Header) ([]byte, string, error) {
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -247,7 +265,7 @@ func (c *Client) getURLExtra(rawURL string, extra http.Header) ([]byte, string, 
 		return nil, "", err
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, "", fmt.Errorf("huggingface denied access to %s (gated or private models need HF_TOKEN)", rawURL)
+		return nil, "", fmt.Errorf("huggingface denied access to %s (gated or private models cannot be rented)", rawURL)
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, "", fmt.Errorf("huggingface path not found: %s", rawURL)
@@ -258,29 +276,26 @@ func (c *Client) getURLExtra(rawURL string, extra http.Header) ([]byte, string, 
 	return body, resp.Header.Get("Link"), nil
 }
 
-func nextLink(link, base string) string {
+func nextLink(link, current string) (string, error) {
+	base, err := url.Parse(current)
+	if err != nil {
+		return "", err
+	}
 	for _, part := range strings.Split(link, ",") {
-		part = strings.TrimSpace(part)
 		if !strings.Contains(part, `rel="next"`) && !strings.Contains(part, "rel=next") {
 			continue
 		}
-		start := strings.Index(part, "<")
-		end := strings.Index(part, ">")
-		if start < 0 || end <= start {
-			continue
+		start, end := strings.Index(part, "<"), strings.Index(part, ">")
+		if start < 0 || end <= start+1 {
+			return "", fmt.Errorf("malformed pagination link")
 		}
-		raw := part[start+1 : end]
-		u, err := url.Parse(raw)
-		if err != nil {
-			return ""
+		next, err := base.Parse(part[start+1 : end])
+		if err != nil || next.Scheme != base.Scheme || next.Host != base.Host || next.Path != base.Path || next.User != nil || next.Fragment != "" {
+			return "", fmt.Errorf("unexpected pagination link for %s", base.Path)
 		}
-		baseURL, err := url.Parse(base)
-		if err != nil || u.Host != baseURL.Host {
-			return ""
-		}
-		return raw
+		return next.String(), nil
 	}
-	return ""
+	return "", nil
 }
 
 func HasGGUF(info *ModelInfo, tree []TreeEntry) bool {
@@ -342,7 +357,7 @@ func DominantDType(info *ModelInfo, cfg *ConfigJSON) (string, int64) {
 		var best string
 		var bestN int64
 		for dt, n := range info.Safetensors.Parameters {
-			if n > bestN {
+			if n > bestN || (n == bestN && dt < best) {
 				bestN = n
 				best = dt
 			}
