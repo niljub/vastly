@@ -185,6 +185,9 @@ func (c *Client) CreateInstance(offerID int64, req CreateRequest) (int64, error)
 		return 0, err
 	}
 	if !resp.Success || resp.Error != "" {
+		if resp.NewContract > 0 {
+			return 0, &AmbiguousCreateError{ReportedID: resp.NewContract, Msg: "conflicting contract ID on rejected create"}
+		}
 		msg := resp.Msg
 		if msg == "" {
 			msg = resp.Error
@@ -210,7 +213,8 @@ func (c *Client) CreateInstance(offerID int64, req CreateRequest) (int64, error)
 // AmbiguousCreateError means the provider accepted create without a contract ID.
 // The rental may already exist and must be reconciled by label.
 type AmbiguousCreateError struct {
-	Msg string
+	ReportedID int64
+	Msg        string
 }
 
 func (e *AmbiguousCreateError) Error() string {
@@ -571,7 +575,7 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 		if strings.HasPrefix(path, "/api/v0/asks/") {
 			var reply CreateResponse
 			if json.Unmarshal(raw, &reply) == nil && (reply.NewContract != 0 || reply.Success) {
-				return nil, &AmbiguousCreateError{Msg: "inconsistent create response"}
+				return nil, &AmbiguousCreateError{ReportedID: reply.NewContract, Msg: "inconsistent create response"}
 			}
 		}
 		var info struct {

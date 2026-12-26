@@ -414,6 +414,13 @@ func (rt *Runtime) upOnce(ctx context.Context, opt UpOptions, lease *activeLease
 	lease.record = st
 	id, err := rt.Vast.CreateInstance(offer.ID, req)
 	if err != nil {
+		var ambiguous *vast.AmbiguousCreateError
+		if errors.As(err, &ambiguous) && ambiguous.ReportedID > 0 {
+			st.InstanceID = ambiguous.ReportedID
+			if persistErr := Save(st); persistErr != nil {
+				return errors.Join(err, persistErr)
+			}
+		}
 		if vast.IsCreateRefused(err) {
 			// Definitive refusal: no accepted request to reconcile.
 			if clearErr := Clear(); clearErr != nil {

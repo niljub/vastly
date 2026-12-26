@@ -176,7 +176,7 @@ TestRecoveryContract in internal/vast/recovery_contract_test.go failed on the ba
 ## Additional recovery and release cases
 
 - Passed at package level in TestRecoveryContract: explicit null provisioning, omitted or malformed status (companion inventory tests), definitive no_such_ask versus ambiguous 409, and partial inventories.
-- Open: contradictory create with a returned ID and a different label-resolved ID. Assert zero DELETEs, one create, nonzero exit and retained recovery after restart.
+- Passed through compiled CLI: conflict-200 and conflict-409 in cmd/vastly/lifecycle_test.go retain the returned ID across down and a second up. Assert zero DELETEs, one create, nonzero exit and retained recovery after restart.
 - Open: known ID disappears before Deleting is persisted. Require complete inventory and authoritative detail absence.
 - Open: recycled PID after lock release; initial inventory 502 followed by success; SIGHUP during startup.
 - Open: tolerate a transient heartbeat or API failure, immediately reject identity and price violations.
