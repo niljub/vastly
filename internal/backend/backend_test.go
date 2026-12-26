@@ -1,6 +1,10 @@
 package backend
 
-import "testing"
+import (
+	"encoding/hex"
+	"strings"
+	"testing"
+)
 
 func TestSelectByRepoType(t *testing.T) {
 	got, err := Select(true, false, "")
@@ -26,5 +30,14 @@ func TestSelectOverride(t *testing.T) {
 func TestToolParser(t *testing.T) {
 	if ToolParser("Qwen2ForCausalLM", "qwen2", "") != "hermes" {
 		t.Fatal("qwen2 should use hermes")
+	}
+}
+
+func TestImagesArePinned(t *testing.T) {
+	for _, name := range []string{LlamaCPP, VLLM} {
+		_, digest, ok := strings.Cut(Image(name), "@sha256:")
+		if raw, err := hex.DecodeString(digest); !ok || err != nil || len(raw) != 32 {
+			t.Errorf("%s image %q has no complete digest", name, Image(name))
+		}
 	}
 }

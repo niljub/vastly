@@ -50,7 +50,7 @@ func Defaults() []Model {
 			MaxContext:     1048576,
 			DefaultContext: 8192,
 			Tools:          "ok",
-			Notes:          "MoE GGUF, about 36 GB. Needs a recent llama.cpp build (qwen4exp).",
+			Notes:          "MoE GGUF, about 36 GB. Uses the qwen4exp architecture.",
 		},
 		{
 			Name:           "qwen2.5-coder-32b",

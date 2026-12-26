@@ -77,6 +77,15 @@ jobs:
           go test -count=1 ./internal/envfile -run '^TestOwned'
           go test -count=1 ./internal/session -run '^Test(StopRequestFileInterruptsLease|DownWithoutSessionLeavesEnv|PlainDownRefusesTwoMatches)$'
 
+  runtime-images:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify pinned image digests without pulling them
+        run: bash .github/scripts/check-images.sh
+
   package:
     runs-on: ubuntu-24.04
     steps:
