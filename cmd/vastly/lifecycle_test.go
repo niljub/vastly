@@ -276,7 +276,7 @@ func interruptSSH(t *testing.T, binary, stage string) {
 			t.Fatalf("down: %v\n%s", err, out)
 		}
 	} else {
-		var sig os.Signal = os.Interrupt
+		sig := os.Interrupt
 		if stage == "hangup" {
 			sig = hangup()
 		}
