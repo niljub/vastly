@@ -127,7 +127,13 @@ print a command instead of calling a tool.
   configuration files and logs private and out of version control.
 - The endpoint uses a per-session key and a loopback SSH tunnel. Set
   `VASTLY_SSH_HOST_FINGERPRINT` to an independently verified OpenSSH SHA256
-  fingerprint to check the host key. Without it, SSH host identity is unverified.
+  fingerprint to check the host key.
+- **Known 1.0 limitation:** without that variable, any SSH host key is accepted,
+  because Vast supplies no fingerprint that Vastly could check. Someone able to
+  intercept the connection could impersonate the host and read prompts, replies
+  and the session endpoint key. Your Vast API key and Hugging Face token are not
+  sent over this connection. Do not use Vastly for confidential data unless you
+  can verify the fingerprint yourself.
 - The container watchdog attempts shutdown after about 15 minutes without a
   heartbeat. It requires container-scoped provider credentials, curl and network access.
   Always verify shutdown independently if the local process dies.

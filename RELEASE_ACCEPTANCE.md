@@ -10,17 +10,17 @@ Sources include [Claude’s findings](https://github.com/niljub/vastly/pull/21#i
 
 ## [#2](https://github.com/niljub/vastly/issues/2) P0: Make rental cancellation and interruption recovery-safe
 
-Status — partial.
+Status — fixed on tested paths.
 
 - [x] Register one cancellation owner before any create; persist unique account/lease label before request and contract ID as soon as known.
   Evidence: upOnce saves the label before the request and the ID after it. TestInterruptDuringDelayedCreateCleansLabel, TestDocumentedCreateReplies.
 - [x] Use iterative retries and one bounded cleanup path; reconcile ambiguous creates by label.
   Evidence: Up retries in a loop and only destroyRecorded cleans up. TestCreateWithoutIDDoesNotRentReplacement.
-- [ ] At each interrupt/timeout/restart point, guarantee confirmed absence or a durable unresolved record and nonzero exit; no second create while unresolved.
+- [x] At each interrupt/timeout/restart point, guarantee confirmed absence or a durable unresolved record and nonzero exit; no second create while unresolved.
   Covered by #22: a hard kill during startup, a record left before the create reply, and a lost record each block the next up (CLI case crash, TestUpStopsBeforeRentingWhenSomethingExists).
-  Open: no fixture interrupts a session after it became ready.
-- [ ] Add deterministic local provider tests for interrupt before response, during replacement, during serving and restart; repeat under race detector.
-  Open: before-response, replacement and restart are covered. The serving phase is not.
+  Serving phase: TestLiveSessionEndsWithVerifiedCleanup, TestLiveSessionKeepsLeaseWhenDeletionFails, CLI cases ready and ready-crash.
+- [x] Add deterministic local provider tests for interrupt before response, during replacement, during serving and restart; repeat under race detector.
+  Evidence: TestInterruptDuringDelayedCreateCleansLabel, TestInterruptDuringReplacementDoesNotLeaveSecondRental, TestRestartReconcilesRecordedRental, TestLiveSessionEndsWithVerifiedCleanup.
 
 ## [#3](https://github.com/niljub/vastly/issues/3) P0: Require authoritative instance deletion verification
 
@@ -113,10 +113,10 @@ Status — partial.
 
 ## [#10](https://github.com/niljub/vastly/issues/10) P1: Authenticate SSH host identity and bound handshake/session deadlines
 
-Status — partial, host identity open.
+Status — partial, host identity accepted as a documented 1.0 limitation.
 
 - [ ] Validate expected host key or verified fingerprint using a trusted control channel; reject mismatch before any model credential is transmitted.
-  Open: without VASTLY_SSH_HOST_FINGERPRINT the host key is accepted unverified. Vast supplies no fingerprint that we know of, so this needs a design decision.
+  Open: without VASTLY_SSH_HOST_FINGERPRINT the host key is accepted unverified. Vast supplies no fingerprint that we know of. Accepted as a documented 1.0 limitation in the README.
 - [x] Apply cancellation/deadlines to connect, handshake, channel open and command execution; bound command output.
   Evidence: TestSilentHandshakeHonorsDeadline, TestSilentHandshakeCancelClosesConn, TestCommandOpenAndExecutionAreBounded.
 - [x] Test silent peer, mismatched key, expired deadline, failed channel and cleanup; retain local loopback-only tunnel binding.
@@ -135,12 +135,12 @@ Status — closed by removing direct mode.
 
 ## [#12](https://github.com/niljub/vastly/issues/12) P1: Prove model endpoint readiness with authenticated completion and tool validation
 
-Status — partial.
+Status — fixed on tested paths.
 
 - [x] Parse response JSON, verify expected model ID/explicit alias and a valid authenticated completion using exported MODEL before publishing endpoint.
   Evidence: TestConfirmReadyRequiresAuthenticatedCompletion, TestConfirmReadyRejectsInvalidResponses.
-- [ ] Treat warmup failure as bounded actionable failure with verified cleanup, not tool unreliability alone.
-  Open: TestReasoningWarmupNeedsFinalAnswer bounds the retry. No fixture follows a warmup failure through to verified cleanup.
+- [x] Treat warmup failure as bounded actionable failure with verified cleanup, not tool unreliability alone.
+  Evidence: TestReasoningWarmupNeedsFinalAnswer bounds the retry. TestWarmupFailureNeverPublishesEndpoint follows a failure through to verified cleanup.
 - [x] Track optional tool capability separately; validate tool name and structured arguments; distinguish transport failure from unsupported.
   Evidence: TestToolProbeValidation.
 - [x] Tests for empty model list, all completion failures, wrong model, malformed JSON, invalid tool arguments and successful control.
@@ -161,12 +161,12 @@ Status — partial.
 
 ## [#14](https://github.com/niljub/vastly/issues/14) P1: Make watchdog leases, tunnel loss and startup recovery observable
 
-Status — partial.
+Status — fixed on tested paths.
 
-- [ ] Explicit lease state and heartbeat contract per supported mode; bound retry, verify cleanup, persist unresolved records and surface warnings.
-  Open: the retry helper is tested in TestRunningLeaseTransientChecks. No test runs the 30-second serving loop.
-- [ ] Monitor tunnel loss, missed heartbeat and startup/crash recovery without assuming the remote watchdog always runs.
-  Open: TestTunnelNoticesLostConnection covers the tunnel alone, not the session reacting to it.
+- [x] Explicit lease state and heartbeat contract per supported mode; bound retry, verify cleanup, persist unresolved records and surface warnings.
+  Evidence: TestLiveSessionSurvivesOneFailedCheck and TestLiveSessionEndsWithVerifiedCleanup run the serving loop with a shortened interval. TestLiveSessionKeepsLeaseWhenDeletionFails.
+- [x] Monitor tunnel loss, missed heartbeat and startup/crash recovery without assuming the remote watchdog always runs.
+  Evidence: the tunnel lost, heartbeat keeps failing, heartbeat hangs and instance vanished cases of TestLiveSessionEndsWithVerifiedCleanup. CLI case ready-crash.
 - [x] Fake-clock tests for expired and healthy leases, failed callback, interrupted startup, unavailable watchdog and reattachment/restart; do not perform live rental tests without separate authorization.
   Evidence: TestWatchdogLease covers healthy, expired, failed callback and unavailable watchdog. TestInterruptDuringDelayedCreateCleansLabel, TestRestartReconcilesRecordedRental.
 
@@ -213,8 +213,8 @@ Status — fixed on tested paths.
 
 - [x] A canceled or expired handshake unblocks promptly and closes the underlying connection.
   Evidence: TestSilentHandshakeHonorsDeadline, TestSilentHandshakeCancelClosesConn, CLI handshake case.
-- [ ] Every interrupt path has a single cleanup owner and either verified deletion or a durable unresolved rental record.
-  Open: covered for create, handshake, session open and hangup. See #2 for the serving phase.
+- [x] Every interrupt path has a single cleanup owner and either verified deletion or a durable unresolved rental record.
+  Evidence: covered for create, handshake, session open, hangup and serving. See #2.
 - [x] No replacement rental while cleanup is unresolved.
   Evidence: TestFailedCleanupDoesNotRentReplacement, TestDocumentedCreateReplies.
 - [x] Reproduce silent peer, Ctrl-C during handshake, deadline, and cleanup under the race detector and packaged CLI; verify bounded exit and no forgotten mock contract.
@@ -280,3 +280,5 @@ The two-build comparison failed under umasks 022 and 077 before archive modes we
 - `session.lock` holds the PID of the last holder for diagnostics. Only the OS lock decides whether a session is active. `up.pid`, liveness checks and start ticks are removed, and no code signals a process.
 - `state.json` gains `seen`, set when Vast first returns the contract with its label. A vanished lease can be cleared only after that.
 - Accepted limits for 1.0: the inventory check and create are not atomic across machines or configuration directories. A managed instance started elsewhere on the account also blocks `up`. A lease whose create reply was lost and whose label never appears has no command to discard it.
+- The serving phase runs against internal/mockssh, a loopback SSH host that forwards to a fake model server. Only the 30-second interval is shortened in tests. No lifecycle change was needed.
+- Observed behavior, unchanged: a live session ends after two consecutive failed provider checks about 250 ms apart, on a single 429, or when one heartbeat gets no reply within 5 seconds.

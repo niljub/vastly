@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/niljub/vastly/internal/mockssh"
 	"github.com/niljub/vastly/internal/vast"
 	"golang.org/x/crypto/ssh"
 )
@@ -40,7 +41,7 @@ func TestCLISilentHandshakeCleanup(t *testing.T) {
 	if packaged := os.Getenv("VASTLY_TEST_PACKAGED_CLI"); packaged != "" {
 		binary = packaged
 	}
-	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages", "hangup", "crash"} {
+	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages", "hangup", "crash", "ready", "ready-crash"} {
 		t.Run(stage, func(t *testing.T) { interruptSSH(t, binary, stage) })
 	}
 }
@@ -102,6 +103,23 @@ func interruptSSH(t *testing.T, binary, stage string) {
 	}()
 
 	const repo = "Qwen/Qwen2.5-Coder-7B-Instruct"
+	sshPort, fingerprint := ln.Addr().(*net.TCPAddr).Port, ssh.FingerprintSHA256(signer.PublicKey())
+	if strings.HasPrefix(stage, "ready") {
+		model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				_, _ = fmt.Fprintf(w, `{"data":[{"id":%q}]}`, repo)
+				return
+			}
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"pong"}}]}`)
+		}))
+		defer model.Close()
+		host, err := mockssh.Start(strings.TrimPrefix(model.URL, "http://"), func(string) int { return 0 })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer host.Close()
+		sshPort, fingerprint = host.Port, host.Fingerprint
+	}
 	const sha = "0123456789abcdef0123456789abcdef01234567"
 	const size = 15231299616
 	var mu sync.Mutex
@@ -139,7 +157,7 @@ func interruptSSH(t *testing.T, binary, stage string) {
 			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Label == "" || strings.Contains(req.Onstart, "synthetic-hf") || req.Env["HF_TOKEN"] != "" || req.Env["HUGGING_FACE_HUB_TOKEN"] != "" {
 				t.Error("invalid public model launch")
 			}
-			active = &vast.Instance{ID: 55, Label: req.Label, ActualStatus: "running", DPHTotal: 0.42, SSHHost: "127.0.0.1", SSHPort: ln.Addr().(*net.TCPAddr).Port}
+			active = &vast.Instance{ID: 55, Label: req.Label, ActualStatus: "running", DPHTotal: 0.42, SSHHost: "127.0.0.1", SSHPort: sshPort}
 			if stage == "accepted-409" {
 				w.WriteHeader(409)
 				_, _ = io.WriteString(w, `{"msg":"offer unavailable"}`)
@@ -199,7 +217,7 @@ func interruptSSH(t *testing.T, binary, stage string) {
 	command := func(args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, binary, args...)
 		cmd.Dir = dir
-		cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "VASTLY_CONFIG_DIR=" + cfg, "VASTLY_VAST_URL=" + srv.URL, "VASTLY_HF_URL=" + srv.URL, "VAST_API_KEY=synthetic-vast", "HF_TOKEN=synthetic-hf", "VASTLY_SSH_HOST_FINGERPRINT=" + ssh.FingerprintSHA256(signer.PublicKey())}
+		cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "VASTLY_CONFIG_DIR=" + cfg, "VASTLY_VAST_URL=" + srv.URL, "VASTLY_HF_URL=" + srv.URL, "VAST_API_KEY=synthetic-vast", "HF_TOKEN=synthetic-hf", "VASTLY_SSH_HOST_FINGERPRINT=" + fingerprint}
 		return cmd
 	}
 	up := command("up", "qwen2.5-coder-7b", "--yes", "--timeout", "1m")
@@ -258,6 +276,18 @@ func interruptSSH(t *testing.T, binary, stage string) {
 		cancel()
 		<-done
 	}()
+	state := filepath.Join(cfg, "state.json")
+	if strings.HasPrefix(stage, "ready") {
+		go func() {
+			for ctx.Err() == nil {
+				if b, err := os.ReadFile(state); err == nil && strings.Contains(string(b), `"ready": true`) {
+					close(connected)
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+	}
 	select {
 	case err := <-done:
 		t.Fatalf("exited before handshake: %v\n%s", err, output.String())
@@ -265,17 +295,54 @@ func interruptSSH(t *testing.T, binary, stage string) {
 	case <-ctx.Done():
 		t.Fatal("no SSH connection")
 	}
+	run := func(want string, fails bool, args ...string) {
+		t.Helper()
+		out, err := command(args...).CombinedOutput()
+		if (err != nil) != fails || ctx.Err() != nil || !strings.Contains(string(out), want) {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+	}
+	second := []string{"up", "qwen2.5-coder-7b", "--yes"}
+	if strings.HasPrefix(stage, "ready") {
+		// A served endpoint must be withdrawn with its rental, whether the
+		// owner cleans up itself or is killed and recovered later.
+		endpoint := filepath.Join(cfg, "endpoint.env")
+		if b, err := os.ReadFile(endpoint); err != nil || !strings.Contains(string(b), "OPENAI_BASE_URL=") {
+			t.Fatalf("missing endpoint: %v", err)
+		}
+		switch {
+		case stage == "ready-crash":
+			if err := up.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			<-done
+			run("no active session", true, "goose")
+			run("may be orphaned", false, "status")
+			run("yes (recorded lease)", true, second...)
+			run("destroyed 55", false, "down")
+		case runtime.GOOS == "windows":
+			run("instance 55 destroyed", false, "down")
+			<-done
+		default:
+			if err := up.Process.Signal(os.Interrupt); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err == nil {
+				t.Fatal("interrupted session reported success")
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		b, _ := os.ReadFile(endpoint)
+		_, stateErr := os.Stat(state)
+		if creates != 1 || deletes != 1 || active != nil || verified < 2 || !os.IsNotExist(stateErr) || strings.Contains(string(b), "OPENAI_") {
+			t.Fatalf("creates=%d deletes=%d active=%t lease=%v endpoint=%q", creates, deletes, active != nil, stateErr, b)
+		}
+		return
+	}
 	if stage == "crash" {
 		// A second up must not rent or disturb the owner. After a hard kill the
 		// OS releases the lock, and only an explicit down may delete the rental.
-		run := func(want string, fails bool, args ...string) {
-			t.Helper()
-			out, err := command(args...).CombinedOutput()
-			if (err != nil) != fails || ctx.Err() != nil || !strings.Contains(string(out), want) {
-				t.Fatalf("%v: %v\n%s", args, err, out)
-			}
-		}
-		second := []string{"up", "qwen2.5-coder-7b", "--yes"}
 		holder := fmt.Sprintf("up pid %d", up.Process.Pid)
 		run(holder, true, second...)
 		run(holder, false, "status")
@@ -283,7 +350,6 @@ func interruptSSH(t *testing.T, binary, stage string) {
 			t.Fatal(err)
 		}
 		<-done
-		state := filepath.Join(cfg, "state.json")
 		saved, err := os.ReadFile(state)
 		if err != nil {
 			t.Fatal(err)

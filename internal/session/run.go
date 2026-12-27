@@ -29,6 +29,9 @@ import (
 	"github.com/niljub/vastly/internal/vram"
 )
 
+// The container watchdog allows about 15 minutes without a heartbeat.
+var heartbeatEvery = 30 * time.Second
+
 type Runtime struct {
 	Vast       *vast.Client
 	Stdout     io.Writer
@@ -535,7 +538,7 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 	if !opt.Hold {
 		return nil
 	}
-	t := time.NewTicker(30 * time.Second)
+	t := time.NewTicker(heartbeatEvery)
 	defer t.Stop()
 	for {
 		select {
