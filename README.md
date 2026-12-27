@@ -114,10 +114,13 @@ print a command instead of calling a tool.
   inspect the recorded ID or label in the console, and retry `vastly down`.
   Use `vastly down ID` to recover an individual target independently. Never
   delete recovery files to force a new rental.
-- If a rental that Vast has shown at least once has since disappeared, `down`
-  and `down --all` clear its record only after Vast confirms it has no instance
-  with that ID and two consecutive complete inventories omit it. Other invisible records,
-  including every record without an ID, stay unresolved.
+- If a rental that Vast has shown at least once to the same account has since
+  disappeared, `down` and `down --all` clear its record only after Vast answers
+  the ID with an explicit empty result and two consecutive complete inventories
+  contain neither the ID nor the label. Authentication failures, other errors
+  and incomplete or inconsistent pages count as unknown. Other invisible
+  records, including every record without an ID, stay unresolved, and `up`
+  does not rent while one exists.
 - `vastly down --all` can affect **every matching Vastly instance on the
   account**, including other projects. Review the targets before confirming.
   `down --all --yes` skips that prompt.

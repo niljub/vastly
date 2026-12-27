@@ -22,6 +22,7 @@ import (
 
 	"github.com/niljub/vastly/internal/mockssh"
 	"github.com/niljub/vastly/internal/vast"
+	"github.com/niljub/vastly/internal/vasttest"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -41,7 +42,7 @@ func TestCLISilentHandshakeCleanup(t *testing.T) {
 	if packaged := os.Getenv("VASTLY_TEST_PACKAGED_CLI"); packaged != "" {
 		binary = packaged
 	}
-	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages", "hangup", "crash", "ready", "ready-crash"} {
+	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages", "hangup", "crash", "ready", "ready-crash", "vanished", "invalid-key"} {
 		t.Run(stage, func(t *testing.T) { interruptSSH(t, binary, stage) })
 	}
 }
@@ -125,12 +126,18 @@ func interruptSSH(t *testing.T, binary, stage string) {
 	var mu sync.Mutex
 	var creates, deletes, verified int
 	var active *vast.Instance
+	var badKey bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		enc := json.NewEncoder(w)
-		if !strings.HasPrefix(r.URL.Path, "/api/v0/") && r.Header.Get("Authorization") != "" {
+		if !strings.HasPrefix(r.URL.Path, "/api/v0/") && !strings.HasPrefix(r.URL.Path, "/api/v1/") && r.Header.Get("Authorization") != "" {
 			t.Error("public model request unexpectedly included credentials")
+		}
+		if badKey && strings.HasPrefix(r.URL.Path, "/api/v") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, vasttest.InvalidKey)
+			return
 		}
 		switch r.URL.Path {
 		case "/api/models/" + repo:
@@ -174,18 +181,18 @@ func interruptSSH(t *testing.T, binary, stage string) {
 				return
 			}
 			_, _ = io.WriteString(w, `{"success":true,"new_contract":55}`)
-		case "/api/v0/instances/":
+		case "/api/v1/instances/":
 			if stage == "partial-pages" && deletes > 0 {
-				_, _ = io.WriteString(w, `{"instances":[],"has_more":true}`)
+				_, _ = io.WriteString(w, vasttest.Page("[]", 1, "next"))
 				return
 			}
 			rows := []vast.Instance{}
 			if active != nil {
 				rows = append(rows, *active)
-			} else if deletes > 0 {
+			} else if creates > 0 {
 				verified++
 			}
-			_ = enc.Encode(map[string]any{"success": true, "instances": rows})
+			_, _ = io.WriteString(w, vasttest.Inventory(rows))
 		case "/api/v0/instances/55/":
 			if r.Method == http.MethodDelete {
 				deletes++
@@ -194,7 +201,7 @@ func interruptSSH(t *testing.T, binary, stage string) {
 				}
 				_, _ = io.WriteString(w, `{"success":true}`)
 			} else if active == nil {
-				_, _ = io.WriteString(w, `{"instances": null}`)
+				_, _ = io.WriteString(w, vasttest.NoInstance)
 			} else {
 				_ = enc.Encode(map[string]any{"success": true, "instances": active})
 			}
@@ -337,6 +344,34 @@ func interruptSSH(t *testing.T, binary, stage string) {
 		_, stateErr := os.Stat(state)
 		if creates != 1 || deletes != 1 || active != nil || verified < 2 || !os.IsNotExist(stateErr) || strings.Contains(string(b), "OPENAI_") {
 			t.Fatalf("creates=%d deletes=%d active=%t lease=%v endpoint=%q", creates, deletes, active != nil, stateErr, b)
+		}
+		return
+	}
+	if stage == "vanished" || stage == "invalid-key" {
+		// The instance disappears after a hard kill. An invalid key must leave
+		// the record in place. The real replies for a deleted ID clear it.
+		if err := up.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		mu.Lock()
+		active, badKey = nil, stage == "invalid-key"
+		mu.Unlock()
+		if stage == "invalid-key" {
+			run("authentication failed", true, "ls")
+			run("authentication failed", true, "down")
+			run("authentication failed", true, "down", "--all", "--yes")
+			run("nothing was rented", true, second...)
+		} else {
+			run("is unresolved", true, second...)
+			run("destroyed 55", false, "down")
+			run("no active instances", false, "ls")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		_, stateErr := os.Stat(state)
+		if creates != 1 || deletes != 0 || os.IsNotExist(stateErr) != (stage == "vanished") || (stage == "vanished" && verified < 3) {
+			t.Fatalf("creates=%d deletes=%d verified=%d lease=%v", creates, deletes, verified, stateErr)
 		}
 		return
 	}

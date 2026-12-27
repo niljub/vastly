@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/niljub/vastly/internal/vast"
+	"github.com/niljub/vastly/internal/vasttest"
 )
 
 func TestRecoveryAfterOwnerExit(t *testing.T) {
@@ -19,14 +20,14 @@ func TestRecoveryAfterOwnerExit(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/api/v0/instances/55/" {
-			_, _ = fmt.Fprint(w, `{"instances": null}`)
+			_, _ = fmt.Fprint(w, vasttest.NoInstance)
 			return
 		}
 		if reads.Add(1) == 1 {
 			w.WriteHeader(502)
 			return
 		}
-		_, _ = fmt.Fprint(w, `{"instances":[]}`)
+		_, _ = fmt.Fprint(w, vasttest.Inventory(`[]`))
 	}))
 	defer srv.Close()
 	rt := Runtime{Vast: vast.New(srv.URL, "fixture")}

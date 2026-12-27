@@ -2,7 +2,6 @@ package session
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/niljub/vastly/internal/catalog"
 	"github.com/niljub/vastly/internal/vast"
+	"github.com/niljub/vastly/internal/vasttest"
 )
 
 func upOptions(dir string) UpOptions {
@@ -31,7 +31,7 @@ func inventoryProvider(t *testing.T, creates *int, reply string) *Runtime {
 		*creates++
 		w.WriteHeader(http.StatusUnauthorized)
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	handleInstances(mux, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			t.Errorf("sent %s %s", r.Method, r.URL.Path)
 		}
@@ -55,16 +55,16 @@ func TestUpStopsBeforeRentingWhenSomethingExists(t *testing.T) {
 		replace     int64
 		want        string // empty means a create is attempted
 	}{
-		{name: "nothing", reply: `{"instances":[]}`},
-		{name: "unmanaged only", reply: `{"instances":[{"id":9,"label":"mine","actual_status":"running"}]}`},
-		{name: "already destroyed", reply: `{"instances":[{"id":55,"label":"vastly-old","actual_status":"destroyed"}]}`},
-		{name: "managed without a record", reply: `{"instances":[` + row + `]}`, want: "vastly down ID"},
-		{name: "stopped managed", reply: `{"instances":[{"id":55,"label":"vastly-old","actual_status":"exited"}]}`, want: "1 managed"},
-		{name: "recorded", reply: `{"instances":[` + row + `]}`, state: &State{InstanceID: 55}, want: "vastly-old (id 55)"},
-		{name: "crash before create reply", reply: `{"instances":[` + row + `]}`, state: &State{}, want: "vastly-old (id 0)"},
-		{name: "recorded but invisible", reply: `{"instances":[]}`, state: &State{InstanceID: 55}, want: "unresolved"},
-		{name: "pending cleanup", reply: `{"instances":[]}`, pending: map[int64]string{66: "vastly-x"}, want: "66"},
-		{name: "replacement with another managed instance", reply: `{"instances":[` + row + `,{"id":56,"label":"vastly-b","actual_status":"running"}]}`, state: &State{InstanceID: 55}, replace: 55, want: "1 managed"},
+		{name: "nothing", reply: vasttest.Inventory(`[]`)},
+		{name: "unmanaged only", reply: vasttest.Inventory(`[{"id":9,"label":"mine","actual_status":"running"}]`)},
+		{name: "already destroyed", reply: vasttest.Inventory(`[{"id":55,"label":"vastly-old","actual_status":"destroyed"}]`)},
+		{name: "managed without a record", reply: vasttest.Inventory(`[` + row + `]`), want: "vastly down ID"},
+		{name: "stopped managed", reply: vasttest.Inventory(`[{"id":55,"label":"vastly-old","actual_status":"exited"}]`), want: "1 managed"},
+		{name: "recorded", reply: vasttest.Inventory(`[` + row + `]`), state: &State{InstanceID: 55}, want: "vastly-old (id 55)"},
+		{name: "crash before create reply", reply: vasttest.Inventory(`[` + row + `]`), state: &State{}, want: "vastly-old (id 0)"},
+		{name: "recorded but invisible", reply: vasttest.Inventory(`[]`), state: &State{InstanceID: 55}, want: "unresolved"},
+		{name: "pending cleanup", reply: vasttest.Inventory(`[]`), pending: map[int64]string{66: "vastly-x"}, want: "66"},
+		{name: "replacement with another managed instance", reply: vasttest.Inventory(`[` + row + `,{"id":56,"label":"vastly-b","actual_status":"running"}]`), state: &State{InstanceID: 55}, replace: 55, want: "1 managed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -113,11 +113,13 @@ func TestIncompleteInventoryStopsUpAndList(t *testing.T) {
 	for _, reply := range []string{
 		"502", ``, `null`, `{}`, `{"instances":null}`, `{"instances":[`,
 		`{"success":false,"instances":[]}`,
-		`{"instances":[],"has_more":true}`,
-		`{"instances":[],"next_token":"abc"}`,
-		`{"instances":[],"total_instances":1}`,
-		`{"instances":[{"label":"vastly-old","actual_status":"running"}]}`,
-		`{"instances":[{"id":55,"label":"vastly-old"}]}`,
+		`{"instances":[]}`,
+		strings.Replace(vasttest.EmptyInventory, "}", `},"has_more":true`, 1),
+		vasttest.Page("[]", 0, "abc"),
+		vasttest.Page("[]", 1, ""),
+		vasttest.InvalidKey,
+		vasttest.Inventory(`[{"label":"vastly-old","actual_status":"running"}]`),
+		vasttest.Inventory(`[{"id":55,"label":"vastly-old"}]`),
 	} {
 		t.Run(reply, func(t *testing.T) {
 			dir := t.TempDir()
@@ -140,13 +142,13 @@ func TestListShowsEveryActiveInstance(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("VASTLY_CONFIG_DIR", dir)
 	creates := 0
-	rt := inventoryProvider(t, &creates, `{"instances":[
+	rt := inventoryProvider(t, &creates, vasttest.Inventory(`[
 		{"id":11,"label":"vastly-a","actual_status":"running","dph_total":0.42},
 		{"id":12,"label":"vastly-b","actual_status":"exited","dph_total":0.5},
 		{"id":13,"label":"vastly-c","actual_status":null},
 		{"id":14,"label":"my\u001b[2Jbox","actual_status":"running","dph_total":1.25},
 		{"id":15,"label":null,"actual_status":"running","dph_total":0.1},
-		{"id":16,"label":"vastly-d","actual_status":"destroyed","dph_total":0.1}]}`)
+		{"id":16,"label":"vastly-d","actual_status":"destroyed","dph_total":0.1}]`))
 	var out bytes.Buffer
 	rt.Stdout = &out
 	if err := Save(&State{InstanceID: 11, Label: "vastly-a", Account: rt.account()}); err != nil {
@@ -201,8 +203,8 @@ func TestConcurrentUpRentsOnce(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusUnauthorized)
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"instances":[]}`)
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, vasttest.Inventory(`[]`))
 	})
 	srv := serializedProvider(mux)
 	defer srv.Close()
@@ -256,7 +258,7 @@ func TestStalePIDFilesAreOnlyDiagnostic(t *testing.T) {
 	}
 	deletes := 0
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	handleInstances(mux, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			deletes++
 			_, _ = io.WriteString(w, `{"success":true}`)
@@ -266,7 +268,7 @@ func TestStalePIDFilesAreOnlyDiagnostic(t *testing.T) {
 		if deletes == 0 {
 			rows = append(rows, vast.Instance{ID: 55, Label: "vastly-old", ActualStatus: "running", DPHTotal: 0.42})
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": rows})
+		_, _ = w.Write([]byte(vasttest.Inventory(rows)))
 	})
 	srv := serializedProvider(mux)
 	defer srv.Close()

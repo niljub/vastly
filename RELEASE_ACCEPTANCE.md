@@ -27,7 +27,7 @@ Status — fixed on tested paths.
 Status — fixed on tested paths.
 
 - [x] Validate provider response envelopes and IDs; only authoritative absence is success.
-  Evidence: TestInvalidInventoryCannotProveAbsence, TestDetailRequiresExactlyOneExpectedInstance, TestRecoveryContract (including next_token and total_instances).
+  Evidence: TestInvalidInventoryCannotProveAbsence, TestDetailRequiresExactlyOneExpectedInstance, TestRecoveryContract, TestListInstancesReadsEveryPageOrFails, TestListInstancesRejectsReusedCursor.
 - [x] Distinguish rejected/unknown/transient verification from absence; bounded retries and clear unresolved ID.
   Evidence: TestVerifyGoneAuthoritativeCases, TestRecoveryAfterOwnerExit.
 - [x] Retain recovery state and return nonzero until deletion is verified; do not print success prematurely.
@@ -268,7 +268,7 @@ The two-build comparison failed under umasks 022 and 077 before archive modes we
 
 ## Provider contract and runtime images
 
-- TestDocumentedCreateReplies failed before the fix on the documented 404, whose code is invalid_args and which names no_such_ask only in its message, and on the documented 400, which left a lease that blocked both up and down. TestRecoveryContract failed on next_token and total_instances. TestDownAllRecoversVanishedLease failed for ready leases and pending deletions. Leases that Vast never listed still stay unresolved.
+- TestDocumentedCreateReplies failed before the fix on the documented 404, whose code is invalid_args and which names no_such_ask only in its message, and on the documented 400, which left a lease that blocked both up and down. Paged and short inventories were accepted. TestDownAllRecoversVanishedLease failed for ready leases and pending deletions. Leases that Vast never listed still stay unresolved.
 - Both images are pinned to index digests. The runtime-images CI job fetches each manifest by digest, hashes it, requires a linux/amd64 image and compares the tag. The llama.cpp build is b13709. An older build, b9603, lacks qwen4exp and could not have loaded the shipped GGUF model.
 - The images declare CUDA 12.9 (vLLM) and 12.8 (llama.cpp) in NVIDIA_REQUIRE_CUDA. The host filter accepted 12.0. TestDefaultFilterMeetsImageCUDA and TestMinCUDADefaultsToImageRequirement failed before the default was raised. An explicit --min-cuda still overrides it.
 - Not verified: whether Vast accepts an image reference with both tag and digest, and whether either image serves its models on a real GPU.
@@ -279,6 +279,10 @@ The two-build comparison failed under umasks 022 and 077 before archive modes we
 - `up` reads the inventory before renting. A managed instance, recorded lease, pending cleanup or incomplete inventory stops it with zero creates and zero deletes.
 - `session.lock` holds the PID of the last holder for diagnostics. Only the OS lock decides whether a session is active. `up.pid`, liveness checks and start ticks are removed, and no code signals a process.
 - `state.json` gains `seen`, set when Vast first returns the contract with its label. A vanished lease can be cleared only after that.
+- Inventory comes from `GET /api/v1/instances/`, following `next_token` to the end. Duplicate rows, reused cursors, a page count other than `instances_found`, a collected or changing total other than `total_instances`, and any missing field make the whole inventory unknown.
+- A vanished lease is cleared only if Vast had shown it to the same account, the detail call returns 200 with `"instances": null`, and two complete inventories contain neither its ID nor its label. A listed row with status `destroyed` still counts as present. 401, 403, 404 (including the `auth_error` Vast sends for an invalid key), 429, 5xx and malformed replies are unknown.
+- internal/vasttest holds the exact replies observed read-only on 2026-12-27 for destroyed contracts, an empty account, an invalid key and a missing key. TestUnresolvedRecoveryNeverRentsAgain, TestDownAllRecoversVanishedLease, TestAuthFailuresAreNeverAbsence and the CLI cases vanished and invalid-key use them.
+- Not verified against the real API: a v1 inventory with instances or with more than one page, and the DELETE reply for a contract that is already gone. Both follow the documentation or stay conservative.
 - Accepted limits for 1.0: the inventory check and create are not atomic across machines or configuration directories. A managed instance started elsewhere on the account also blocks `up`. A lease whose create reply was lost and whose label never appears has no command to discard it.
 - The serving phase runs against internal/mockssh, a loopback SSH host that forwards to a fake model server. Only the 30-second interval is shortened in tests. It exposed one defect, now fixed: stopping during a check reported a heartbeat failure instead of an interruption. Cleanup was correct in both cases.
 - Observed behavior, unchanged: a live session ends after two consecutive failed provider checks about 250 ms apart, on a single 429, or when one heartbeat gets no reply within 5 seconds.

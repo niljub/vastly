@@ -8,24 +8,26 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/niljub/vastly/internal/vasttest"
 )
 
 func TestInvalidInventoryCannotProveAbsence(t *testing.T) {
 	const item = `{"id":55,"label":"vastly-a","actual_status":"running"}`
 	for _, tc := range []struct{ name, reply string }{
-		{"null row", `{"instances":[null]}`},
-		{"missing id", `{"instances":[{"actual_status":"running"}]}`},
-		{"zero id", `{"instances":[{"id":0,"actual_status":"destroyed"}]}`},
-		{"negative id", `{"instances":[{"id":-1,"actual_status":"destroyed"}]}`},
-		{"string id", `{"instances":[{"id":"55","actual_status":"running"}]}`},
-		{"missing status", `{"instances":[{"id":55}]}`},
-		{"blank status", `{"instances":[{"id":55,"actual_status":"   "}]}`},
-		{"duplicate id", `{"instances":[` + item + "," + item + `]}`},
-		{"duplicate conflicting status", `{"instances":[` + item + `,{"id":55,"actual_status":"destroyed"}]}`},
-		{"empty with error", `{"error":"inventory unavailable","instances":[]}`},
-		{"contradictory envelope", `{"success":true,"error":{"message":"inventory unavailable"},"instances":[]}`},
-		{"null success", `{"success":null,"instances":[]}`},
-		{"mixed valid and null", `{"instances":[` + item + `,null]}`},
+		{"null row", vasttest.Inventory(`[null]`)},
+		{"missing id", vasttest.Inventory(`[{"actual_status":"running"}]`)},
+		{"zero id", vasttest.Inventory(`[{"id":0,"actual_status":"destroyed"}]`)},
+		{"negative id", vasttest.Inventory(`[{"id":-1,"actual_status":"destroyed"}]`)},
+		{"string id", vasttest.Inventory(`[{"id":"55","actual_status":"running"}]`)},
+		{"missing status", vasttest.Inventory(`[{"id":55}]`)},
+		{"blank status", vasttest.Inventory(`[{"id":55,"actual_status":"   "}]`)},
+		{"duplicate id", vasttest.Inventory(`[` + item + "," + item + `]`)},
+		{"duplicate conflicting status", vasttest.Inventory(`[` + item + `,{"id":55,"actual_status":"destroyed"}]`)},
+		{"empty with error", strings.Replace(vasttest.EmptyInventory, "{", `{"error":"inventory unavailable",`, 1)},
+		{"contradictory envelope", strings.Replace(vasttest.EmptyInventory, "{", `{"error":{"message":"inventory unavailable"},`, 1)},
+		{"null success", strings.Replace(vasttest.EmptyInventory, "true", "null", 1)},
+		{"mixed valid and null", vasttest.Inventory(`[` + item + `,null]`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

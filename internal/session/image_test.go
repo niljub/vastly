@@ -10,6 +10,7 @@ import (
 
 	"github.com/niljub/vastly/internal/catalog"
 	"github.com/niljub/vastly/internal/vast"
+	"github.com/niljub/vastly/internal/vasttest"
 )
 
 // The image reaches the paid request, so inspect the payload itself.
@@ -22,8 +23,8 @@ func TestLaunchPayloadPinsImage(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.WriteHeader(http.StatusUnauthorized)
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"instances":[]}`))
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(vasttest.Inventory(`[]`)))
 	})
 	srv := serializedProvider(mux)
 	defer srv.Close()

@@ -16,6 +16,7 @@ import (
 
 	"github.com/niljub/vastly/internal/catalog"
 	"github.com/niljub/vastly/internal/vast"
+	"github.com/niljub/vastly/internal/vasttest"
 )
 
 func TestPriceRejectsUnknownWeightSize(t *testing.T) {
@@ -118,7 +119,7 @@ func TestUpRejectsConflictingEnvBeforeCreate(t *testing.T) {
 	}
 	var creates atomic.Int32
 	mux := p0Mux(t, []vast.Offer{p0Offer(7, 0.42)})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{"instances":[]}`)) })
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(vasttest.Inventory(`[]`))) })
 	mux.HandleFunc("/api/v0/asks/", func(w http.ResponseWriter, r *http.Request) { creates.Add(1); w.WriteHeader(http.StatusBadRequest) })
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -170,14 +171,14 @@ func TestUpRetriesNextOfferOnCreate400(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 55})
 	})
 	destroyed := false
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		if destroyed || label == "" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+			_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{})))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: label, ActualStatus: "exited", DPHTotal: 0.50}}})
+		_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{{ID: 55, Label: label, ActualStatus: "exited", DPHTotal: 0.50}})))
 	})
 	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -247,7 +248,7 @@ func TestUpDoesNotRetryCreateAuthError(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write([]byte(`{"msg":"bad key"}`))
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{"instances":[]}`)) })
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(vasttest.Inventory(`[]`))) })
 	authSrv := httptest.NewServer(mux)
 	defer authSrv.Close()
 	rt := &Runtime{Vast: vast.New(authSrv.URL, "k"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
@@ -267,14 +268,14 @@ func TestDownAllDestroysLabeled(t *testing.T) {
 	var mu sync.Mutex
 	destroyed := map[int64]bool{}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		list := []vast.Instance{{ID: 2, Label: "other", ActualStatus: "running"}}
 		if !destroyed[1] {
 			list = append([]vast.Instance{{ID: 1, Label: "vastly-aaa", ActualStatus: "running"}}, list...)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": list})
+		_, _ = w.Write([]byte(vasttest.Inventory(list)))
 	})
 	mux.HandleFunc("/api/v0/instances/1/", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -356,16 +357,14 @@ func mockVast(t *testing.T, opt mockOpts) *httptest.Server {
 		label = req.Label
 		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 55})
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		if destroyed || label == "" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+			_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{})))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"instances": []vast.Instance{{ID: 55, Label: label, ActualStatus: opt.status, DPHTotal: 0.42}},
-		})
+		_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{{ID: 55, Label: label, ActualStatus: opt.status, DPHTotal: 0.42}})))
 	})
 	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()

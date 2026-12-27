@@ -27,13 +27,10 @@ func TestRecoveryContract(t *testing.T) {
 			}
 		})
 	}
-	for _, field := range []string{`"partial":true`, `"has_more":true`, `"next":"page2"`, `"total":2`, `"complete":false`, `"pagination":{"next_cursor":"x"}`, `"next_token":"eyJpZCI6MTIzfQ=="`, `"total_instances":42`} {
+	for _, field := range []string{`"partial":true`, `"has_more":true`, `"next":"page2"`, `"total":2`, `"complete":false`, `"pagination":{"next_cursor":"x"}`} {
 		if _, err := decodeInstances([]byte(`{"instances":[],`+field+`}`), false); err == nil {
 			t.Errorf("accepted incomplete inventory %s", field)
 		}
-	}
-	if _, err := decodeInstances([]byte(`{"success":true,"instances_found":1,"total_instances":1,"next_token":null,"instances":[{"id":55,"actual_status":"running"}]}`), false); err != nil {
-		t.Errorf("rejected complete inventory: %v", err)
 	}
 	rows, err := decodeInstances([]byte(`{"instances":[{"id":55,"actual_status":null}]}`), false)
 	if err != nil || len(rows) != 1 || rows[0].ActualStatus != "provisioning" {

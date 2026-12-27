@@ -69,8 +69,8 @@ func (rt *Runtime) verifyGone(id int64) error {
 	return verifyAbsent(ctx, rt.Vast.WithContext(ctx), target{ID: id})
 }
 
-// A successful DELETE only acknowledges a request. A destroyed status or
-// two consecutive well-formed inventories must corroborate it.
+// A successful DELETE only acknowledges a request. Two consecutive complete
+// inventories without the ID and the label must corroborate it.
 func verifyAbsent(ctx context.Context, c *vast.Client, t target) error {
 	absent := 0
 	for transient := 0; ; {
@@ -87,7 +87,7 @@ func verifyAbsent(ctx context.Context, c *vast.Client, t target) error {
 			}
 			continue
 		}
-		missing, destroyed := true, false
+		missing := true
 		for _, row := range list {
 			if t.Label != "" && row.Label == t.Label && row.ID != t.ID {
 				return fmt.Errorf("label %q now also matches %d", t.Label, row.ID)
@@ -98,11 +98,7 @@ func verifyAbsent(ctx context.Context, c *vast.Client, t target) error {
 			if t.Label != "" && row.Label != t.Label {
 				return fmt.Errorf("label changed for %d", t.ID)
 			}
-			destroyed = strings.EqualFold(row.ActualStatus, "destroyed")
 			missing = false
-		}
-		if destroyed {
-			return nil
 		}
 		if missing {
 			absent++
@@ -171,14 +167,14 @@ func (rt *Runtime) remove(t target, retry bool, secret string, persist func(targ
 	return verifyAbsent(ctx, c, t)
 }
 
-// Absence proves nothing until Vast has shown the instance once. A create
-// reply alone can be contradictory, or ahead of the inventory.
-func (st *State) recoverable() bool {
-	return st.InstanceID != 0 && (st.Seen || st.Ready || st.Deleting)
+// Absence proves nothing until Vast has shown the instance once to this same
+// account. A create reply alone can be contradictory, or ahead of the inventory.
+func (rt *Runtime) recoverable(st *State) bool {
+	return st.InstanceID != 0 && st.Account == rt.account() && (st.Seen || st.Ready || st.Deleting)
 }
 
 func (rt *Runtime) destroyRecorded(st *State) error {
-	err := rt.remove(target{ID: st.InstanceID, Label: st.Label}, st.recoverable(), st.APIKey, func(t target) error {
+	err := rt.remove(target{ID: st.InstanceID, Label: st.Label}, rt.recoverable(st), st.APIKey, func(t target) error {
 		st.InstanceID = t.ID
 		st.Deleting = true
 		st.Ready = false
@@ -316,7 +312,7 @@ func (rt *Runtime) downTargets(all bool, wantID int64, st *State) error {
 		switch {
 		case row != nil:
 			recordedID = row.ID
-		case st.recoverable():
+		case rt.recoverable(st):
 			// destroyRecorded still requires an empty detail reply and repeated absence.
 			recordedID = st.InstanceID
 			targets[recordedID] = st.Label

@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -271,11 +272,11 @@ func decodeInstances(raw []byte, detail bool) ([]Instance, error) {
 			if string(val) != "true" {
 				return nil, ErrInventory
 			}
-		case "next", "next_page", "next_cursor", "next_token", "pagination", "continuation_token":
+		case "next", "next_page", "next_cursor", "pagination", "continuation_token":
 			if string(val) != "null" && string(val) != `""` {
 				return nil, ErrInventory
 			}
-		case "total", "total_count", "total_instances":
+		case "total", "total_count":
 			var count int
 			if json.Unmarshal(val, &count) != nil || count != len(rows) {
 				return nil, ErrInventory
@@ -315,12 +316,70 @@ func (c *Client) GetInstance(id int64) (*Instance, error) {
 	return &list[0], nil
 }
 
+// ListInstances returns the whole v1 inventory or an error. A short, changing
+// or inconsistent listing is an error, because absence from it proves nothing.
 func (c *Client) ListInstances() ([]Instance, error) {
-	raw, err := c.do(http.MethodGet, "/api/v0/instances/", nil)
-	if err != nil {
-		return nil, err
+	const path = "/api/v1/instances/"
+	list := []Instance{}
+	ids := map[int64]bool{}
+	cursors := map[string]bool{}
+	total, query := -1, ""
+	for {
+		raw, err := c.do(http.MethodGet, path+query, nil)
+		if err != nil {
+			return nil, err
+		}
+		rows, pageTotal, next, err := decodePage(raw)
+		if err != nil {
+			return nil, err
+		}
+		if total >= 0 && pageTotal != total {
+			return nil, fmt.Errorf("%w: total changed from %d to %d between pages", ErrInventory, total, pageTotal)
+		}
+		total = pageTotal
+		for _, inst := range rows {
+			if ids[inst.ID] {
+				return nil, fmt.Errorf("%w: id %d on more than one page", ErrInventory, inst.ID)
+			}
+			ids[inst.ID] = true
+		}
+		list = append(list, rows...)
+		if next == "" {
+			if len(list) != total {
+				return nil, fmt.Errorf("%w: received %d of %d instances", ErrInventory, len(list), total)
+			}
+			return list, nil
+		}
+		if len(rows) == 0 || len(list) >= total || cursors[next] {
+			return nil, fmt.Errorf("%w: pagination does not advance", ErrInventory)
+		}
+		cursors[next] = true
+		query = "?after_token=" + url.QueryEscape(next)
 	}
-	return decodeInstances(raw, false)
+}
+
+// decodePage requires every v1 envelope field. An empty cursor is the last page.
+func decodePage(raw []byte) (rows []Instance, total int, next string, err error) {
+	rows, err = decodeInstances(raw, false)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	var page struct {
+		Success *bool           `json:"success"`
+		Found   *int            `json:"instances_found"` // on this page
+		Total   *int            `json:"total_instances"` // on all pages
+		Next    json.RawMessage `json:"next_token"`
+	}
+	if json.Unmarshal(raw, &page) != nil || page.Success == nil || page.Found == nil || page.Total == nil || len(page.Next) == 0 {
+		return nil, 0, "", fmt.Errorf("%w: incomplete page", ErrInventory)
+	}
+	if *page.Found != len(rows) {
+		return nil, 0, "", fmt.Errorf("%w: page reports %d instances but has %d", ErrInventory, *page.Found, len(rows))
+	}
+	if string(page.Next) != "null" && (json.Unmarshal(page.Next, &next) != nil || next == "") {
+		return nil, 0, "", fmt.Errorf("%w: invalid page cursor", ErrInventory)
+	}
+	return rows, *page.Total, next, nil
 }
 
 func (c *Client) DestroyInstance(id int64) error {
@@ -359,7 +418,7 @@ func IsGone(err error) bool {
 	}
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound {
-		return httpErr.Code != "auth_error"
+		return !httpErr.auth()
 	}
 	return err.Error() == "vast.ai HTTP 404"
 }
@@ -372,11 +431,16 @@ type HTTPError struct {
 	Msg    string
 }
 
+// Vast answers a missing key with 403 and an invalid one with 404.
+func (e *HTTPError) auth() bool {
+	return e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden || (e.Status == http.StatusNotFound && e.Code == "auth_error")
+}
+
 func (e *HTTPError) Error() string {
 	if e == nil {
 		return "vast.ai HTTP error"
 	}
-	if e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden {
+	if e.auth() {
 		if e.Msg != "" {
 			return fmt.Sprintf("vast.ai authentication failed: HTTP %d: %s", e.Status, e.Msg)
 		}
@@ -394,7 +458,7 @@ func IsAuthError(err error) bool {
 	}
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) {
-		return httpErr.Status == http.StatusUnauthorized || httpErr.Status == http.StatusForbidden
+		return httpErr.auth()
 	}
 	return false
 }
@@ -592,7 +656,7 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 	if len(raw) > 8<<20 {
 		return nil, fmt.Errorf("oversized provider response")
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || (method == http.MethodGet && resp.StatusCode != http.StatusOK) {
 		msg := c.redact(vastResponseMsg(raw))
 		if strings.HasPrefix(path, "/api/v0/asks/") {
 			var reply CreateResponse

@@ -15,6 +15,7 @@ import (
 
 	"github.com/niljub/vastly/internal/mockssh"
 	"github.com/niljub/vastly/internal/vast"
+	"github.com/niljub/vastly/internal/vasttest"
 )
 
 type syncBuffer struct {
@@ -134,14 +135,14 @@ func startLive(t *testing.T, s *liveSession) *liveSession {
 		s.label = req.Label
 		_, _ = io.WriteString(w, `{"success":true,"new_contract":55}`)
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, _ *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		rows := []vast.Instance{}
 		if s.label != "" && !s.gone {
 			rows = append(rows, row())
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": rows})
+		_, _ = w.Write([]byte(vasttest.Inventory(rows)))
 	})
 	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
@@ -161,7 +162,7 @@ func startLive(t *testing.T, s *liveSession) *liveSession {
 			return
 		}
 		if s.gone {
-			_, _ = io.WriteString(w, `{"instances": null}`)
+			_, _ = io.WriteString(w, vasttest.NoInstance)
 			return
 		}
 		s.checks++
