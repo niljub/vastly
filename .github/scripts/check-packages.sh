@@ -83,6 +83,8 @@ archive_name=$(basename "${linux[0]}" _linux_amd64.tar.gz)
 archive_version="v${archive_name#vastly_}"
 tar -xzf "${linux[0]}" -C "$scratch" vastly
 [[ $("$scratch/vastly" --version) == "vastly version $archive_version" ]]
+# Replay the lifecycle fixtures through the binary that would be released.
+VASTLY_TEST_PACKAGED_CLI="$scratch/vastly" go test -count=1 ./cmd/vastly
 if (( $# )); then
   [[ "$archive_version" == "$version" ]]
   # Export only files checked above for the attestation and draft release.

@@ -2,12 +2,13 @@ package session
 
 import (
 	"fmt"
-	"github.com/niljub/vastly/internal/vast"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"sync/atomic"
 	"testing"
+
+	"github.com/niljub/vastly/internal/vast"
 )
 
 func TestRecoveryAfterOwnerExit(t *testing.T) {

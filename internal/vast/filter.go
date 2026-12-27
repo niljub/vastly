@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/niljub/vastly/internal/backend"
 )
 
 // Filter is the hardware and host quality gate applied to live offers.
@@ -30,16 +32,16 @@ type Filter struct {
 	VRAMUsable      float64 // fraction of GPU RAM usable; 0 means 1.0
 }
 
-func DefaultFilter(backend string) Filter {
+func DefaultFilter(name string) Filter {
 	f := Filter{
-		MinCUDA:         12.0,
+		MinCUDA:         backend.MinCUDA(name),
 		MinMemBW:        400,
 		MinReliability:  0.98,
 		MinInetDownMbps: 200,
 		RequireVerified: true,
 		CPUArch:         "amd64",
 	}
-	if backend == "vllm" {
+	if name == backend.VLLM {
 		f.MinComputeCap = 750
 		f.VRAMUsable = 0.90
 	} else {

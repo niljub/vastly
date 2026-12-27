@@ -56,7 +56,8 @@ Check `./vastly status` and confirm teardown in the Vast console if uncertain.
   KV cache and runtime headroom must fit on one GPU, using 90% of device memory
   for vLLM. `--disk` must cover the weights plus 20 GB for llama.cpp or 40 GB
   for vLLM, with a 32 GB minimum. Use `--context` to adjust the context length.
-- Default filters require verified amd64 hosts with reliability ≥ 0.98, CUDA ≥ 12,
+- Default filters require verified amd64 hosts with reliability ≥ 0.98, CUDA ≥ 12.9
+  for vLLM or ≥ 12.8 for llama.cpp (required by the pinned images),
   GPU bandwidth ≥ 400 GB/s, compute capability ≥ 7.0 (7.5 for vLLM) and advertised
   download ≥ 200 Mb/s. CMP cards are excluded. `--datacenter-only` selects DC hosts.
   See `vastly up --help` for overrides.
@@ -105,10 +106,10 @@ print a command instead of calling a tool.
   inspect the recorded ID or label in the console, and retry `vastly down`.
   Use `vastly down ID` to recover an individual target independently. Never
   delete recovery files to force a new rental.
-- If the watchdog, the console or the host already removed a recorded instance,
-  `vastly down` clears the record once Vast returns 404 for its ID and two
-  consecutive inventories omit it. A record with ID 0 never clears this way.
-  Check the console for its label.
+- If a rental that was ready, or that was already being deleted, has since
+  disappeared, `down` and `down --all` clear its record only after Vast returns
+  404 for its ID and two consecutive complete inventories omit it. Other
+  invisible records stay unresolved.
 - `vastly down --all` can affect **every matching Vastly instance on the
   account**, including other projects. Review the targets before confirming.
   `down --all --yes` skips that prompt.

@@ -228,7 +228,7 @@ type offerFlags struct {
 
 func addOfferFlags(cmd *cobra.Command, f *offerFlags) {
 	cmd.Flags().IntVar(&f.minComputeCap, "min-compute-cap", 0, "minimum CUDA compute capability x100 (0 = backend default)")
-	cmd.Flags().Float64Var(&f.minCUDA, "min-cuda", 12.0, "minimum cuda_max_good")
+	cmd.Flags().Float64Var(&f.minCUDA, "min-cuda", 0, "minimum cuda_max_good (0 = required by the backend image)")
 	cmd.Flags().Float64Var(&f.minMemBW, "min-mem-bw", 400, "minimum GPU memory bandwidth GB/s")
 	cmd.Flags().Float64Var(&f.minReliability, "min-reliability", 0.98, "minimum reliability2")
 	cmd.Flags().Float64Var(&f.minInetDown, "min-inet-down", 200, "minimum host download speed in Mb/s")
@@ -244,7 +244,9 @@ func (f offerFlags) filter(backend string, maxPrice float64) vast.Filter {
 	if f.minComputeCap > 0 {
 		out.MinComputeCap = f.minComputeCap
 	}
-	out.MinCUDA = f.minCUDA
+	if f.minCUDA > 0 {
+		out.MinCUDA = f.minCUDA
+	}
 	out.MinMemBW = f.minMemBW
 	out.MinReliability = f.minReliability
 	out.MinInetDownMbps = f.minInetDown
