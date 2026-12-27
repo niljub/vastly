@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/niljub/vastly/internal/catalog"
+	"github.com/niljub/vastly/internal/vasttest"
 )
 
 func TestDiskGBHeadroom(t *testing.T) {
@@ -88,15 +89,21 @@ func TestWatchdogLease(t *testing.T) {
 		t.Skip("requires bash")
 	}
 	for _, tc := range []struct {
-		name, age, status string
-		deletes           int
-		want              string
+		name, age, status, body string
+		deletes                 int
+		want                    string
 	}{
-		{"healthy", "900", "200", 0, "healthy"},
-		{"gone", "901", "404", 1, "GET"},
-		{"still-present", "901", "200", 3, "exhausted retries"},
-		{"unavailable", "901", "503", 3, "exhausted retries"},
-		{"missing-key", "901", "503", 0, "watchdog unavailable"},
+		{"healthy", "900", "200", `{"instances": {"id":23}}`, 0, "healthy"},
+		{"gone", "901", "200", vasttest.NoInstance, 1, "GET"},
+		{"still-present", "901", "200", `{"instances": {"id":23}}`, 60, "unresolved"},
+		{"invalid-key", "901", "404", vasttest.InvalidKey, 60, "unresolved"},
+		{"no-key", "901", "403", vasttest.LoginRequired, 60, "unresolved"},
+		{"empty-404", "901", "404", "", 60, "unresolved"},
+		{"null-with-error-status", "901", "503", vasttest.NoInstance, 60, "unresolved"},
+		{"failed-envelope", "901", "200", `{"success":false,"instances":null}`, 60, "unresolved"},
+		{"malformed", "901", "200", `{"instances": null`, 60, "unresolved"},
+		{"unavailable", "901", "000", "", 60, "unresolved"},
+		{"missing-key", "901", "503", "", 0, "watchdog unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const fake = `set -euo pipefail
@@ -117,7 +124,7 @@ curl(){
   esac
   case " $* " in
     *" -X DELETE "*) echo DELETE >&2; echo 200;;
-    *" -X GET "*) echo GET >&2; echo "$STATUS";;
+    *" -X GET "*) echo GET >&2; printf '%s\n%s' "$BODY" "$STATUS";;
     *) return 1;;
   esac
 }
@@ -126,12 +133,12 @@ curl(){
 			defer cancel()
 			script := strings.ReplaceAll(watchdogScript(), "https://console.vast.ai", "http://127.0.0.1:1")
 			cmd := exec.CommandContext(ctx, bash, "-c", fake+script+"wait $!\n")
-			cmd.Env = []string{"PATH=/nonexistent", "AGE=" + tc.age, "STATUS=" + tc.status, "CONTAINER_ID=23"}
+			cmd.Env = []string{"PATH=/nonexistent", "AGE=" + tc.age, "STATUS=" + tc.status, "BODY=" + tc.body, "CONTAINER_ID=23"}
 			if tc.name != "missing-key" {
 				cmd.Env = append(cmd.Env, "CONTAINER_API_KEY=synthetic")
 			}
 			out, err := cmd.CombinedOutput()
-			if (err != nil) != (tc.deletes == 3 || tc.name == "missing-key") || strings.Count(string(out), "DELETE") != tc.deletes || !strings.Contains(string(out), tc.want) || strings.Contains(string(out), "synthetic") {
+			if (err != nil) != (tc.deletes > 1 || tc.name == "missing-key") || strings.Count(string(out), "DELETE") != tc.deletes || !strings.Contains(string(out), tc.want) || strings.Contains(string(out), "synthetic") {
 				t.Fatalf("unexpected watchdog outcome %q (%v)", out, err)
 			}
 		})

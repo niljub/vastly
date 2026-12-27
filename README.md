@@ -148,7 +148,7 @@ print a command instead of calling a tool.
   sent over this connection. Do not use Vastly for confidential data unless you
   can verify the fingerprint yourself.
 - The container watchdog attempts shutdown after about 15 minutes without a
-  heartbeat. It requires container-scoped provider credentials, curl and network access.
+  heartbeat and retries for about an hour. It is not a spending limit. It requires container-scoped provider credentials, curl and network access.
   Always verify shutdown independently if the local process dies.
 
 ## Release checks

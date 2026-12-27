@@ -101,6 +101,8 @@ func Onstart(m catalog.Model, context int, apiKey, hfToken string) string {
 	return b.String()
 }
 
+// Only an explicit empty detail reply confirms the deletion. Vast also sends
+// 404 for a rejected key. The retries cover an outage of about an hour.
 func watchdogScript() string {
 	return `touch /tmp/vastly-heartbeat
 (
@@ -110,23 +112,24 @@ func watchdogScript() string {
   fi
   url="https://console.vast.ai/api/v0/instances/${CONTAINER_ID}/"
   export -n CONTAINER_API_KEY
-  status_code() {
-    curl -s --connect-timeout 5 --max-time 15 -X "$1" -H @- -o /dev/null -w '%{http_code}' "$url" <<< "Authorization: Bearer $CONTAINER_API_KEY" || true
+  request() {
+    curl -s --connect-timeout 5 --max-time 15 -X "$1" -H @- -w '\n%{http_code}' "$url" <<< "Authorization: Bearer $CONTAINER_API_KEY" || true
   }
   while true; do
     sleep 30
     now=$(date +%s)
     mt=$(stat -c %Y /tmp/vastly-heartbeat 2>/dev/null || echo 0)
     if [ $((now-mt)) -gt 900 ]; then
-      for attempt in 1 2 3; do
-        status_code DELETE >/dev/null
-        if [ "$(status_code GET)" = 404 ]; then
+      for ((attempt=1; attempt<=60; attempt++)); do
+        request DELETE >/dev/null
+        reply=$(request GET)
+        if [ "${reply//[[:space:]]/}" = '{"instances":null}200' ]; then
           exit 0
         fi
         echo "vastly watchdog could not confirm shutdown (attempt $attempt)" >&2
-        if [ "$attempt" != 3 ]; then sleep 10; fi
+        if [ "$attempt" != 60 ]; then sleep 60; fi
       done
-      echo "vastly watchdog exhausted retries; check the Vast console" >&2
+      echo "vastly watchdog cleanup unresolved; check the Vast console" >&2
       exit 1
     fi
   done
