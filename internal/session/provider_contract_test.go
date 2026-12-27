@@ -3,6 +3,7 @@ package session
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -104,19 +105,29 @@ func TestDocumentedCreateReplies(t *testing.T) {
 
 // down --all must reach the same guarded recovery as down. Only a lease that
 // was ready, already deleting or listed before may be cleared when its instance is gone.
+// The replies were observed on destroyed contracts. Vast sends no 404 for them,
+// but does for an invalid key.
 func TestDownAllRecoversVanishedLease(t *testing.T) {
+	const gone = `{"instances": null}`
+	const invalidKey = `{"success":false,"error":"auth_error","msg":"Invalid user key"}`
 	for _, tc := range []struct {
 		name   string
 		state  State
 		detail int
+		reply  string
 		clear  bool
 	}{
-		{"ready", State{InstanceID: 55, Ready: true}, 404, true},
-		{"deletion pending", State{InstanceID: 55, Deleting: true}, 404, true},
-		{"detail unavailable", State{InstanceID: 55, Ready: true}, 502, false},
-		{"crashed before ready", State{InstanceID: 55, Seen: true}, 404, true},
-		{"never listed", State{InstanceID: 55}, 404, false},
-		{"label only", State{Ready: true, Seen: true}, 404, false},
+		{"ready", State{InstanceID: 55, Ready: true}, 200, gone, true},
+		{"deletion pending", State{InstanceID: 55, Deleting: true}, 200, gone, true},
+		{"detail unavailable", State{InstanceID: 55, Ready: true}, 502, gone, false},
+		{"invalid key", State{InstanceID: 55, Ready: true}, 404, invalidKey, false},
+		{"unexplained 404", State{InstanceID: 55, Ready: true}, 404, "", false},
+		{"failed envelope", State{InstanceID: 55, Ready: true}, 200, `{"success":false,"instances":null}`, false},
+		{"missing field", State{InstanceID: 55, Ready: true}, 200, `{"success":true}`, false},
+		{"empty list", State{InstanceID: 55, Ready: true}, 200, `{"instances":[]}`, false},
+		{"crashed before ready", State{InstanceID: 55, Seen: true}, 200, gone, true},
+		{"never listed", State{InstanceID: 55}, 200, gone, false},
+		{"label only", State{Ready: true, Seen: true}, 200, gone, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("VASTLY_CONFIG_DIR", t.TempDir())
@@ -127,6 +138,7 @@ func TestDownAllRecoversVanishedLease(t *testing.T) {
 				}
 				if r.URL.Path != "/api/v0/instances/" {
 					w.WriteHeader(tc.detail)
+					_, _ = io.WriteString(w, tc.reply)
 					return
 				}
 				_, _ = io.WriteString(w, `{"instances":[{"id":9,"label":"unrelated","actual_status":"running"}]}`)
@@ -278,5 +290,45 @@ func TestMalformedSSHEndpointIsCleanedUp(t *testing.T) {
 				t.Fatalf("creates=%d deletes=%d lease=%+v env=%v err=%v\n%s", creates, deletes, st, statErr, err, out.String())
 			}
 		})
+	}
+}
+
+// A new contract may not be visible yet. Startup keeps polling through that.
+func TestUpPollsUntilContractIsVisible(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	label, polls, deleted := "", 0, false
+	mux := p0Mux(t, []vast.Offer{p0Offer(7, 0.42)})
+	mux.HandleFunc("/api/v0/asks/7/", func(w http.ResponseWriter, r *http.Request) {
+		var req vast.CreateRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		label = req.Label
+		_, _ = io.WriteString(w, `{"success":true,"new_contract":55}`)
+	})
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, _ *http.Request) {
+		if label == "" || deleted {
+			_, _ = io.WriteString(w, `{"instances":[]}`)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"instances":[{"id":55,"label":%q,"actual_status":"exited"}]}`, label)
+	})
+	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deleted = true
+			_, _ = io.WriteString(w, `{"success":true}`)
+			return
+		}
+		if polls++; polls == 1 {
+			_, _ = io.WriteString(w, `{"instances": null}`)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"instances":{"id":55,"label":%q,"actual_status":"exited","dph_total":0.42}}`, label)
+	})
+	srv := serializedProvider(mux)
+	defer srv.Close()
+	rt := &Runtime{Vast: vast.New(srv.URL, "fixture-key"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+	err := rt.Up(upOptions(dir))
+	if err == nil || !strings.Contains(err.Error(), "entered status exited") || polls != 2 || !deleted {
+		t.Fatalf("polls=%d deleted=%t err=%v", polls, deleted, err)
 	}
 }

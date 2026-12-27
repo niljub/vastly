@@ -1,6 +1,7 @@
 package session
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -152,8 +153,9 @@ func (rt *Runtime) remove(t target, retry bool, secret string, persist func(targ
 		if !retry || t.ID == 0 {
 			return fmt.Errorf("recorded lease %q (id %d) is not visible", t.Label, t.ID)
 		}
-		if _, err := c.GetInstance(t.ID); !vast.IsGone(err) {
-			return fmt.Errorf("cannot confirm previous deletion of %d", t.ID)
+		// A 404 can be an authentication failure, so it is not evidence.
+		if _, err := c.GetInstance(t.ID); !errors.Is(err, vast.ErrNoInstance) {
+			return fmt.Errorf("cannot confirm that %d is gone: %w", t.ID, cmp.Or(err, errors.New("still returned by Vast")))
 		}
 	} else {
 		t.ID = row.ID
@@ -315,7 +317,7 @@ func (rt *Runtime) downTargets(all bool, wantID int64, st *State) error {
 		case row != nil:
 			recordedID = row.ID
 		case st.recoverable():
-			// destroyRecorded still requires a detail 404 and repeated absence.
+			// destroyRecorded still requires an empty detail reply and repeated absence.
 			recordedID = st.InstanceID
 			targets[recordedID] = st.Label
 		default:

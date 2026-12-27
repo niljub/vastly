@@ -194,7 +194,7 @@ func interruptSSH(t *testing.T, binary, stage string) {
 				}
 				_, _ = io.WriteString(w, `{"success":true}`)
 			} else if active == nil {
-				http.NotFound(w, r)
+				_, _ = io.WriteString(w, `{"instances": null}`)
 			} else {
 				_ = enc.Encode(map[string]any{"success": true, "instances": active})
 			}

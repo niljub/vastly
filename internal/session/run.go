@@ -768,7 +768,7 @@ func (rt *Runtime) waitRunning(ctx context.Context, st *State, stall *StallWatch
 		inst, err := rt.checkInstance(st)
 		if err != nil {
 			var apiErr *vast.HTTPError
-			if !errors.As(err, &apiErr) || (apiErr.Status != 404 && apiErr.Status < 500) {
+			if !errors.Is(err, vast.ErrNoInstance) && (!errors.As(err, &apiErr) || (apiErr.Status != 404 && apiErr.Status < 500)) {
 				return nil, err
 			}
 		} else {

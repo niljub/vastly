@@ -19,7 +19,7 @@ func TestRecoveryAfterOwnerExit(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/api/v0/instances/55/" {
-			http.NotFound(w, r)
+			_, _ = fmt.Fprint(w, `{"instances": null}`)
 			return
 		}
 		if reads.Add(1) == 1 {

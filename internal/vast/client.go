@@ -233,6 +233,10 @@ func IsAmbiguousCreate(err error) bool {
 // silently turn a live contract into a different (zero) contract.
 var ErrInventory = errors.New("invalid instance inventory")
 
+// ErrNoInstance is a successful detail reply without an instance. Vast sends
+// it for destroyed and unknown IDs alike, so it needs corroboration.
+var ErrNoInstance = fmt.Errorf("%w: no instance with this ID", ErrInventory)
+
 func decodeInstances(raw []byte, detail bool) ([]Instance, error) {
 	var wrap struct {
 		Success   json.RawMessage `json:"success"`
@@ -243,6 +247,9 @@ func decodeInstances(raw []byte, detail bool) ([]Instance, error) {
 		return nil, fmt.Errorf("%w: incomplete or failed response", ErrInventory)
 	}
 	data := wrap.Instances
+	if detail && string(data) == "null" {
+		return nil, ErrNoInstance
+	}
 	if detail && data[0] == '{' {
 		data = append(append([]byte{'['}, data...), ']')
 	}
@@ -345,13 +352,14 @@ func (c *Client) DestroyInstance(id int64) error {
 	return nil
 }
 
+// IsGone reports a 404 to a DELETE. Vast also answers an invalid key with 404.
 func IsGone(err error) bool {
 	if err == nil {
 		return false
 	}
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound {
-		return true
+		return httpErr.Code != "auth_error"
 	}
 	return err.Error() == "vast.ai HTTP 404"
 }

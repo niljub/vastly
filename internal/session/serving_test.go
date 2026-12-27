@@ -161,7 +161,7 @@ func startLive(t *testing.T, s *liveSession) *liveSession {
 			return
 		}
 		if s.gone {
-			http.NotFound(w, r)
+			_, _ = io.WriteString(w, `{"instances": null}`)
 			return
 		}
 		s.checks++

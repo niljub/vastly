@@ -19,6 +19,10 @@ func TestDestroy404IsGone(t *testing.T) {
 	if !IsGone(fmtError("vast.ai HTTP 404")) {
 		t.Fatal("IsGone")
 	}
+	// Vast also answers an invalid key with 404.
+	if IsGone(&HTTPError{Status: http.StatusNotFound, Code: "auth_error", Msg: "Invalid user key"}) {
+		t.Fatal("authentication failure counted as gone")
+	}
 }
 
 func TestDestroyFailureEnvelope(t *testing.T) {

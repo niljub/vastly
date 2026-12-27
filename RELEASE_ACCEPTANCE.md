@@ -33,7 +33,7 @@ Status — fixed on tested paths.
 - [x] Retain recovery state and return nonzero until deletion is verified; do not print success prematurely.
   Evidence: TestDownKeepsStateWhenVerificationUnavailable, TestUpInterruptKeepsEnvWhenDestroyUnresolved.
 - [x] Add fixtures for 200 failure envelope, 403, 503, malformed/missing status, still present, genuine 404.
-  Evidence: TestVerifyGoneAuthoritativeCases, TestFailedInventoryEnvelopeDoesNotVerifyDeletion. The live detail reply for a deleted instance remains unverified.
+  Evidence: TestVerifyGoneAuthoritativeCases, TestFailedInventoryEnvelopeDoesNotVerifyDeletion. Read-only checks on five destroyed contracts returned 200 with `"instances": null`, never 404, and an invalid key returned 404 (see the comment on #22). TestDownAllRecoversVanishedLease uses those replies.
 
 ## [#4](https://github.com/niljub/vastly/issues/4) P0: Block replacement rentals while create or cleanup is unresolved
 
@@ -254,7 +254,7 @@ TestRecoveryContract in internal/vast/recovery_contract_test.go failed on the ba
 
 ## Recovery and interruption checkpoint
 
-- TestRecoveryAfterOwnerExit covers a formerly ready, known contract, a transient initial inventory 502, a detail 404 and repeated complete inventories. Label-only records still block replacement.
+- TestRecoveryAfterOwnerExit covers a formerly ready, known contract, a transient initial inventory 502, an empty detail reply and repeated complete inventories. Label-only records still block replacement.
 - The CLI suite exercises accepted-409 and partial-pages as well as both conflicting-ID envelopes, a silent handshake and a stalled session open. VASTLY_TEST_PACKAGED_CLI selects the archive binary for the same fixtures.
 - Unix handles SIGHUP through the existing cancellation owner. The hangup fixture verifies the real signal terminates the CLI and confirms deletion.
 
