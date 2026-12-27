@@ -134,9 +134,14 @@ func watchdogScript() string {
     fi
   done
 ) &
+echo "$!" > /tmp/vastly-watchdog
 unset CONTAINER_API_KEY
 `
 }
+
+// WatchdogCheck succeeds only while the watchdog process runs in the container.
+// It does not show that Vast would accept the container's key.
+const WatchdogCheck = `kill -0 "$(cat /tmp/vastly-watchdog)"`
 
 func filepathBase(p string) string {
 	if i := strings.LastIndex(p, "/"); i >= 0 {

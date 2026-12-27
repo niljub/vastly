@@ -501,6 +501,9 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 	if err := rt.waitHealthy(ctx, st, opt, conn, stall, offer); err != nil {
 		return err
 	}
+	if err := rt.retry(ctx, func() error { return conn.checkWatchdog(ctx) }); err != nil {
+		return err
+	}
 	if err := ConfirmReadyContext(ctx, st.BaseURL, st.APIKey, st.Model); err != nil {
 		return err
 	}

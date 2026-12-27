@@ -168,7 +168,7 @@ Status — fixed on tested paths.
 - [x] Monitor tunnel loss, missed heartbeat and startup/crash recovery without assuming the remote watchdog always runs.
   Evidence: the tunnel lost, heartbeat keeps failing, heartbeat hangs and instance vanished cases of TestLiveSessionEndsWithVerifiedCleanup. CLI case ready-crash.
 - [x] Fake-clock tests for expired and healthy leases, failed callback, interrupted startup, unavailable watchdog and reattachment/restart; do not perform live rental tests without separate authorization.
-  Evidence: TestWatchdogLease covers healthy, expired, failed callback and unavailable watchdog. Only 200 with `"instances": null` confirms a deletion. Authentication failures, any 404 and malformed replies are retried once a minute for an hour. Not observed on a real container. TestInterruptDuringDelayedCreateCleansLabel, TestRestartReconcilesRecordedRental.
+  Evidence: TestWatchdogLease covers healthy, expired, failed callback and unavailable watchdog. Only 200 with `"instances": null` confirms a deletion. Authentication failures, any 404 and malformed replies are retried once a minute for an hour. Not observed on a real container. TestWatchdogCheck, TestLiveSessionRequiresWatchdog and TestLiveSessionRepeatsWatchdogCheckAfterOutage: no ready endpoint without a running watchdog. TestInterruptDuringDelayedCreateCleansLabel, TestRestartReconcilesRecordedRental.
 
 ## [#15](https://github.com/niljub/vastly/issues/15) P1: Upgrade supported Go and dependencies; gate release on vulnerability checks
 

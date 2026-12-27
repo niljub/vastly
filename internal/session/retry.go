@@ -8,8 +8,10 @@ import (
 	"net"
 	"time"
 
+	"github.com/niljub/vastly/internal/launch"
 	"github.com/niljub/vastly/internal/sshx"
 	"github.com/niljub/vastly/internal/vast"
+	"golang.org/x/crypto/ssh"
 )
 
 // How long a rental is kept while Vast or the connection does not answer. The
@@ -100,6 +102,23 @@ func (rt *Runtime) retry(ctx context.Context, op func() error) error {
 type link struct {
 	tunnel  *sshx.Tunnel
 	connect func(context.Context) (*sshx.Tunnel, error)
+}
+
+// checkWatchdog requires a running watchdog. Only a command that ran and failed
+// shows that it is missing. Anything else is a connection failure.
+func (l *link) checkWatchdog(ctx context.Context) error {
+	if err := l.beat(ctx); err != nil {
+		return err
+	}
+	_, err := sshx.RunContext(ctx, l.tunnel.Client(), launch.WatchdogCheck, 5*time.Second)
+	var exit *ssh.ExitError
+	if errors.As(err, &exit) {
+		return errors.New("the container watchdog is not running, so nothing would stop the rental if this computer failed")
+	}
+	if err != nil {
+		return connectionError{fmt.Errorf("watchdog check failed: %w", err)}
+	}
+	return nil
 }
 
 func (l *link) beat(ctx context.Context) error {

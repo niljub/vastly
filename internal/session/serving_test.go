@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/niljub/vastly/internal/launch"
 	"github.com/niljub/vastly/internal/mockssh"
 	"github.com/niljub/vastly/internal/vast"
 	"github.com/niljub/vastly/internal/vasttest"
@@ -45,6 +46,9 @@ type liveSession struct {
 	beats, checks            int
 	gone, deleteFails        bool
 	warmupFails              bool
+	noWatchdog               bool
+	watchdogDrops            int // checks that lose the connection
+	watchdogChecks           int
 	rate                     float64
 	detailErrors, beatErrors int // failures left, negative means permanent
 	beatHangs                bool
@@ -105,6 +109,17 @@ func startLive(t *testing.T, s *liveSession) *liveSession {
 	host, err := mockssh.Start(strings.TrimPrefix(model.URL, "http://"), func(command string) int {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if command == launch.WatchdogCheck {
+			s.watchdogChecks++
+			if takeFailure(&s.watchdogDrops) {
+				go s.host.Drop()
+				return -1
+			}
+			if s.noWatchdog {
+				return 1
+			}
+			return 0
+		}
 		if !strings.Contains(command, "vastly-heartbeat") {
 			return 1
 		}
@@ -387,6 +402,35 @@ func TestLiveSessionKeepsLeaseWhenDeletionFails(t *testing.T) {
 	}
 	if env, err := os.ReadFile(s.env); err != nil || string(env) != "KEEP=1\n" {
 		t.Fatalf("endpoint file %q, %v", env, err)
+	}
+}
+
+// Without a watchdog nothing stops the rental if this computer fails, so it
+// must never become ready.
+func TestLiveSessionRequiresWatchdog(t *testing.T) {
+	s := startLive(t, &liveSession{noWatchdog: true})
+	err := s.result(t)
+	env, readErr := os.ReadFile(s.env)
+	if err == nil || !strings.Contains(err.Error(), "watchdog is not running") || s.watchdogChecks != 1 || s.creates != 1 || s.deletes != 1 || !s.gone || readErr != nil || string(env) != "KEEP=1\n" || strings.Contains(s.out.String(), "endpoint ready") {
+		t.Fatalf("checks=%d creates=%d deletes=%d env=%q err=%v\n%s", s.watchdogChecks, s.creates, s.deletes, env, err, s.out.String())
+	}
+	if st, err := Load(); err != nil || st != nil {
+		t.Fatalf("lease left behind: %+v, %v", st, err)
+	}
+}
+
+// A lost connection says nothing about the watchdog, so the check is repeated.
+func TestLiveSessionRepeatsWatchdogCheckAfterOutage(t *testing.T) {
+	s := startLive(t, &liveSession{watchdogDrops: 2})
+	s.ready(t)
+	s.set(func() {
+		if s.watchdogChecks != 3 || s.creates != 1 || s.deletes != 0 {
+			t.Errorf("checks=%d creates=%d deletes=%d", s.watchdogChecks, s.creates, s.deletes)
+		}
+	})
+	close(s.interrupt)
+	if err := s.result(t); err == nil || s.deletes != 1 {
+		t.Fatalf("deletes=%d err=%v", s.deletes, err)
 	}
 }
 

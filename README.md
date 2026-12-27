@@ -149,7 +149,14 @@ print a command instead of calling a tool.
   can verify the fingerprint yourself.
 - The container watchdog attempts shutdown after about 15 minutes without a
   heartbeat and retries for about an hour. It is not a spending limit. It requires container-scoped provider credentials, curl and network access.
+  `up` reports the endpoint as ready only if the watchdog is running, and otherwise
+  destroys the instance. This does not prove that Vast would accept its credentials.
   Always verify shutdown independently if the local process dies.
+- **Known billing risk:** the watchdog exists only once the container has started.
+  If this computer fails or the reply to the create request is lost before that,
+  an instance can keep running and charging. Run `vastly ls`, then `vastly down`
+  or `vastly down ID`, and check the Vast console. The hourly rate cap limits the
+  price per hour, not the total.
 
 ## Release checks
 

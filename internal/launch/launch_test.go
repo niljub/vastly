@@ -2,7 +2,9 @@ package launch
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -132,6 +134,7 @@ curl(){
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			script := strings.ReplaceAll(watchdogScript(), "https://console.vast.ai", "http://127.0.0.1:1")
+			script = strings.ReplaceAll(script, "/tmp/", t.TempDir()+"/")
 			cmd := exec.CommandContext(ctx, bash, "-c", fake+script+"wait $!\n")
 			cmd.Env = []string{"PATH=/nonexistent", "AGE=" + tc.age, "STATUS=" + tc.status, "BODY=" + tc.body, "CONTAINER_ID=23"}
 			if tc.name != "missing-key" {
@@ -140,6 +143,36 @@ curl(){
 			out, err := cmd.CombinedOutput()
 			if (err != nil) != (tc.deletes > 1 || tc.name == "missing-key") || strings.Count(string(out), "DELETE") != tc.deletes || !strings.Contains(string(out), tc.want) || strings.Contains(string(out), "synthetic") {
 				t.Fatalf("unexpected watchdog outcome %q (%v)", out, err)
+			}
+		})
+	}
+}
+
+// Run the check that up sends against the real script and a real process.
+func TestWatchdogCheck(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil || runtime.GOOS == "windows" {
+		t.Skip("requires bash on Unix")
+	}
+	for _, tc := range []struct {
+		name, key, after string
+		running          bool
+	}{
+		{"running", "synthetic", "", true},
+		{"missing-key", "", "wait $! || true\n", false},
+		{"killed", "synthetic", "kill $!; wait $! || true\n", false},
+		{"never-started", "synthetic", "kill $!; rm /tmp/vastly-watchdog\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			script := "set -euo pipefail\ncurl(){ return 1; }\nsleep(){ while :; do command sleep 0.05; done; }\n" + watchdogScript() + tc.after +
+				"pid=$!\nif sh -c '" + WatchdogCheck + "'; then echo RUNNING; else echo ABSENT; fi\nkill $pid 2>/dev/null || true\n"
+			cmd := exec.CommandContext(ctx, bash, "-c", strings.ReplaceAll(script, "/tmp/", t.TempDir()+"/"))
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "CONTAINER_ID=23", "CONTAINER_API_KEY=" + tc.key}
+			out, err := cmd.CombinedOutput()
+			if err != nil || strings.Contains(string(out), "RUNNING") != tc.running || strings.Contains(string(out), "ABSENT") == tc.running {
+				t.Fatalf("unexpected check result %q (%v)", out, err)
 			}
 		})
 	}
