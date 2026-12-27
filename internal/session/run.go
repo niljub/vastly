@@ -540,12 +540,20 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 	}
 	t := time.NewTicker(heartbeatEvery)
 	defer t.Stop()
+	// Stopping also cancels a check in flight and closes its connection. Report
+	// the stop, not the failure it caused.
+	ended := func(err error) error {
+		if lifetime.Err() != nil {
+			return fmt.Errorf("interrupted: %w", lifetime.Err())
+		}
+		return err
+	}
 	for {
 		select {
 		case <-lifetime.Done():
-			return fmt.Errorf("interrupted: %w", lifetime.Err())
+			return ended(nil)
 		case <-tunnel.Done():
-			return errors.New("SSH tunnel lost; stopping rental")
+			return ended(errors.New("SSH tunnel lost; stopping rental"))
 		case <-t.C:
 			if err := checkRunningWithRetry(lifetime, func() error {
 				_, err := sshx.RunContext(lifetime, client, "touch /tmp/vastly-heartbeat", 5*time.Second)
@@ -558,7 +566,7 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 					return true
 				}
 			}); err != nil {
-				return fmt.Errorf("heartbeat failed: %w", err)
+				return ended(fmt.Errorf("heartbeat failed: %w", err))
 			}
 			// Startup may have expired. Use the foreground lifetime to recheck
 			// identity and billing, without letting a hung request starve the watchdog.
@@ -568,7 +576,7 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 			err := checkRunningWithRetry(checkCtx, func() error { _, err := active.checkTerms(st); return err }, transientTerms)
 			cancel()
 			if err != nil {
-				return fmt.Errorf("cannot verify running rental: %w", err)
+				return ended(fmt.Errorf("cannot verify running rental: %w", err))
 			}
 		}
 	}

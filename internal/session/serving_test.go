@@ -46,6 +46,7 @@ type liveSession struct {
 	rate                     float64
 	detailErrors, beatErrors int // failures left, negative means permanent
 	beatHangs                bool
+	hung                     int
 
 	dir, env  string
 	host      *mockssh.Host
@@ -104,6 +105,7 @@ func startLive(t *testing.T, s *liveSession) *liveSession {
 			return 1
 		}
 		if s.beatHangs {
+			s.hung++
 			return -1
 		}
 		if takeFailure(&s.beatErrors) {
@@ -240,6 +242,11 @@ func TestLiveSessionEndsWithVerifiedCleanup(t *testing.T) {
 			if err := other.Down(false); err != nil {
 				t.Errorf("down: %v", err)
 			}
+		}, "interrupted", 1},
+		{"interrupt during a heartbeat", func(t *testing.T, s *liveSession) {
+			s.set(func() { s.beatHangs = true })
+			s.waitFor(t, "heartbeat in flight", func() bool { return s.hung > 0 })
+			close(s.interrupt)
 		}, "interrupted", 1},
 		{"tunnel lost", func(_ *testing.T, s *liveSession) { s.host.Close() }, "tunnel lost", 1},
 		{"heartbeat keeps failing", func(_ *testing.T, s *liveSession) { s.set(func() { s.beatErrors = -1 }) }, "heartbeat failed", 1},
