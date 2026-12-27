@@ -582,10 +582,6 @@ func TestDownWithoutSessionLeavesEnv(t *testing.T) {
 func TestStopRequestFileInterruptsLease(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("VASTLY_CONFIG_DIR", dir)
-	if err := WritePID(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = ClearPID() }()
 	rt := &Runtime{}
 	lease, stop := rt.beginLease()
 	defer stop()
@@ -606,7 +602,7 @@ func TestDownWrongIDLeavesLiveSession(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("VASTLY_CONFIG_DIR", dir)
 	const owner = "local-session"
-	release, err := acquire("session")
+	release, err := acquire("session", "up")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -728,7 +724,7 @@ func TestDownReportsSessionStoppedByUp(t *testing.T) {
 	if err := Save(&State{InstanceID: 447, Label: "vastly-live", Owner: owner}); err != nil {
 		t.Fatal(err)
 	}
-	release, err := acquire("session")
+	release, err := acquire("session", "up")
 	if err != nil {
 		t.Fatal(err)
 	}

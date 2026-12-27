@@ -4,14 +4,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/niljub/vastly/internal/config"
 )
 
 func stopPath() (string, error) {
-	path, err := pidPath()
+	dir, err := config.Dir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(filepath.Dir(path), "up.stop"), nil
+	return filepath.Join(dir, "up.stop"), nil
 }
 
 func requestStop(owner string) error {

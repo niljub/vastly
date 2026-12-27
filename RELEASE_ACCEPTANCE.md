@@ -1,6 +1,8 @@
-# Release acceptance for PR #21
+# Release acceptance for PRs #21 and #22
 
 Baseline `6edee070527dc88783f6aaafc4da10f453c73207`. Release blocked. A checked item names tests or CI jobs that cover every clause on synthetic fixtures. It is not evidence of real provider or GPU behavior. Run all package tests under the race detector and exercise the packaged CLI after each lifecycle change. Preserve create counts, delete targets, surviving provider rows and journal contents in fixture assertions.
+
+Scope for 1.0: Vastly is a single-user CLI. The gate is no duplicate rental, no lost lease record and no signal to an unrelated process. Rarer recovery cases stop with an explanation and leave the decision to the user.
 
 A pending create permits no replacement. A known ID and the unique lease label must agree before deletion. Only authoritative teardown clears recovery state. Explicit null provisioning status must stay distinct from an omitted or malformed field. Pin runtime image identities and test the launch payload.
 
@@ -15,7 +17,8 @@ Status — partial.
 - [x] Use iterative retries and one bounded cleanup path; reconcile ambiguous creates by label.
   Evidence: Up retries in a loop and only destroyRecorded cleans up. TestCreateWithoutIDDoesNotRentReplacement.
 - [ ] At each interrupt/timeout/restart point, guarantee confirmed absence or a durable unresolved record and nonzero exit; no second create while unresolved.
-  Open: interruption at every persisted step is not exercised, and no fixture interrupts a session after it became ready.
+  Covered by #22: a hard kill during startup, a record left before the create reply, and a lost record each block the next up (CLI case crash, TestUpStopsBeforeRentingWhenSomethingExists).
+  Open: no fixture interrupts a session after it became ready.
 - [ ] Add deterministic local provider tests for interrupt before response, during replacement, during serving and restart; repeat under race detector.
   Open: before-response, replacement and restart are covered. The serving phase is not.
 
@@ -39,7 +42,7 @@ Status — partial.
 - [x] Treat missing/ambiguous create ID as potentially active, reconcile uniquely labeled provider inventory and persist recovery record.
   Evidence: TestCreateWithoutIDDoesNotRentReplacement; CLI cases conflict-200, conflict-409 and accepted-409.
 - [x] No replacement create before confirmed absence of the prior rental; only retry definitive offer-specific refusals.
-  Evidence: TestDocumentedCreateReplies uses the documented 400, 404, 410 and 429 bodies. TestFailedCleanupDoesNotRentReplacement.
+  Evidence: TestDocumentedCreateReplies uses the documented 400, 404, 410 and 429 bodies. TestFailedCleanupDoesNotRentReplacement. TestUpStopsBeforeRentingWhenSomethingExists and TestIncompleteInventoryStopsUpAndList cover the inventory check before the first create.
 - [ ] Honor provider rate limits; use a single bounded attempt/deadline policy.
   Open: a 429 on create is never retried, but a 429 while polling ends startup without honoring the limit.
 - [x] Fixtures prove no duplicate create on unresolved cleanup, timeout, malformed success, 429 or lost response.
@@ -64,12 +67,12 @@ Status — partial.
 
 - [x] Reject unsupported arguments or implement a documented explicit ID selector with verified account, exact label and contract identity before any signal/delete.
   Evidence: TestDownIDDeletesOnlyThatInstance, TestDownWrongIDLeavesLiveSession, TestDamagedRecoveryFilesStopEverySideEffect (other account).
-- [ ] Lock single-session state before side effects or use independent atomic journal records keyed by owner and lease; prevent cross-session overwrites/PID reuse errors.
-  Open: the session lock exists, but no test runs two up processes against one directory.
+- [x] Lock single-session state before side effects or use independent atomic journal records keyed by owner and lease; prevent cross-session overwrites/PID reuse errors.
+  Evidence: TestConcurrentUpRentsOnce, TestStalePIDFilesAreOnlyDiagnostic, TestLockRecordsHolder. The CLI case crash runs a second up process against a live session and again after a hard kill.
 - [x] Validate inventory; preview broad `--all` targets and report every independently attempted unresolved ID, preserving recovery state.
   Evidence: TestDownAllAttemptsAndRecordsEachTarget, TestDownAllRecoversVanishedLease.
 - [ ] Tests for wrong ID, unrelated labels/PIDs, shared directory, concurrent down, corrupt state and malformed inventory with zero unintended deletes.
-  Open: corrupt state, unrelated labels and malformed inventory are covered. Concurrent down and a shared directory are not.
+  Open: corrupt state, unrelated labels and malformed inventory are covered. A shared directory, stale PIDs and concurrent up are covered by #22. Concurrent down is not.
 
 ## [#7](https://github.com/niljub/vastly/issues/7) P1: Validate model artifact sizes, backend compatibility and GPU fit before renting
 
@@ -244,14 +247,14 @@ TestRecoveryContract in internal/vast/recovery_contract_test.go failed on the ba
 
 - Passed at package level in TestRecoveryContract: explicit null provisioning, omitted or malformed status (companion inventory tests), definitive no_such_ask versus ambiguous 409, and partial inventories.
 - Passed through compiled CLI: conflict-200 and conflict-409 in cmd/vastly/lifecycle_test.go retain the returned ID across down and a second up. Assert zero DELETEs, one create, nonzero exit and retained recovery after restart.
-- Passed for previously ready contracts in TestRecoveryAfterOwnerExit; pre-readiness cases retain conservative recovery. Require complete inventory and authoritative detail absence.
-- Passed: recycled PID on Linux with a recorded start tick, initial inventory 502 followed by success, and SIGHUP during a silent SSH handshake. Legacy PID-only records retain their original guard.
+- Passed for previously ready contracts in TestRecoveryAfterOwnerExit. #22 extends this to any contract Vast has shown once (TestDownAllRecoversVanishedLease, TestFirstSightingIsPersisted). Require complete inventory and authoritative detail absence.
+- Passed: initial inventory 502 followed by success, and SIGHUP during a silent SSH handshake. #22 replaces the PID and start-tick checks with the OS lock on every platform.
 - Implemented: one bounded retry for a failed heartbeat on a live tunnel or a transient API check. TestRunningLeaseTransientChecks verifies provider retry and immediate refusal on identity and price errors.
 - Passed: TestReasoningWarmupNeedsFinalAnswer validates the larger retry budget and final text requirement.
 
 ## Recovery and interruption checkpoint
 
-- TestRecoveryAfterOwnerExit covers a formerly ready, known contract, a recycled Linux PID with a different start tick, a transient initial inventory 502, a detail 404 and repeated complete inventories. Legacy PID-only records retain their conservative guard. Label-only records still block replacement.
+- TestRecoveryAfterOwnerExit covers a formerly ready, known contract, a transient initial inventory 502, a detail 404 and repeated complete inventories. Label-only records still block replacement.
 - The CLI suite exercises accepted-409 and partial-pages as well as both conflicting-ID envelopes, a silent handshake and a stalled session open. VASTLY_TEST_PACKAGED_CLI selects the archive binary for the same fixtures.
 - Unix handles SIGHUP through the existing cancellation owner. The hangup fixture verifies the real signal terminates the CLI and confirms deletion.
 
@@ -265,7 +268,15 @@ The two-build comparison failed under umasks 022 and 077 before archive modes we
 
 ## Provider contract and runtime images
 
-- TestDocumentedCreateReplies failed before the fix on the documented 404, whose code is invalid_args and which names no_such_ask only in its message, and on the documented 400, which left a lease that blocked both up and down. TestRecoveryContract failed on next_token and total_instances. TestDownAllRecoversVanishedLease failed for ready leases and pending deletions. Leases that were never ready still stay unresolved.
+- TestDocumentedCreateReplies failed before the fix on the documented 404, whose code is invalid_args and which names no_such_ask only in its message, and on the documented 400, which left a lease that blocked both up and down. TestRecoveryContract failed on next_token and total_instances. TestDownAllRecoversVanishedLease failed for ready leases and pending deletions. Leases that Vast never listed still stay unresolved.
 - Both images are pinned to index digests. The runtime-images CI job fetches each manifest by digest, hashes it, requires a linux/amd64 image and compares the tag. The llama.cpp build is b13709. An older build, b9603, lacks qwen4exp and could not have loaded the shipped GGUF model.
 - The images declare CUDA 12.9 (vLLM) and 12.8 (llama.cpp) in NVIDIA_REQUIRE_CUDA. The host filter accepted 12.0. TestDefaultFilterMeetsImageCUDA and TestMinCUDADefaultsToImageRequirement failed before the default was raised. An explicit --min-cuda still overrides it.
 - Not verified: whether Vast accepts an image reference with both tag and digest, and whether either image serves its models on a real GPU.
+
+## Simplified recovery scope (#22)
+
+- `vastly ls` lists every active instance with its ID, status, hourly rate and whether Vastly manages it. TestListShowsEveryActiveInstance.
+- `up` reads the inventory before renting. A managed instance, recorded lease, pending cleanup or incomplete inventory stops it with zero creates and zero deletes.
+- `session.lock` holds the PID of the last holder for diagnostics. Only the OS lock decides whether a session is active. `up.pid`, liveness checks and start ticks are removed, and no code signals a process.
+- `state.json` gains `seen`, set when Vast first returns the contract with its label. A vanished lease can be cleared only after that.
+- Accepted limits for 1.0: the inventory check and create are not atomic across machines or configuration directories. A managed instance started elsewhere on the account also blocks `up`. A lease whose create reply was lost and whose label never appears has no command to discard it.

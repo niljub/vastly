@@ -41,7 +41,7 @@ func newRoot(version string) *cobra.Command {
 		SilenceErrors: true,
 		Version:       version,
 	}
-	root.AddCommand(modelsCmd(), priceCmd(), upCmd(), statusCmd(), downCmd(), gooseCmd(), hostsCmd())
+	root.AddCommand(modelsCmd(), priceCmd(), upCmd(), lsCmd(), statusCmd(), downCmd(), gooseCmd(), hostsCmd())
 	return root
 }
 
@@ -446,6 +446,21 @@ func hostsCmd() *cobra.Command {
 		},
 	})
 	return cmd
+}
+
+func lsCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "ls",
+		Short: "List every active Vast.ai instance and whether vastly manages it",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			rt, err := runtime()
+			if err != nil {
+				return err
+			}
+			return rt.List()
+		},
+	}
 }
 
 func statusCmd() *cobra.Command {

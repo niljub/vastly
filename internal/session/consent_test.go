@@ -47,6 +47,9 @@ func TestFallbackConsentAndPriceCap(t *testing.T) {
 				w.WriteHeader(http.StatusUnauthorized)
 				_, _ = w.Write([]byte(`{"msg":"synthetic refusal"}`))
 			})
+			mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"instances":[]}`))
+			})
 			srv := serializedProvider(mux)
 			defer srv.Close()
 			var out bytes.Buffer
@@ -122,6 +125,11 @@ func TestStartupRejectsUnapprovedRateOrIdentity(t *testing.T) {
 					http.NotFound(w, r)
 					return
 				}
+				if label == "" {
+					_, _ = w.Write([]byte(`{"instances":[]}`))
+					return
+				}
+				// Another managed instance appears after the check before rental.
 				rows := []vast.Instance{{ID: 77, Label: "vastly-unrelated", DPHTotal: .20, ActualStatus: "running"}}
 				if deletes.Load() == 0 {
 					rows = append(rows, vast.Instance{ID: 55, Label: label, DPHTotal: tc.rate, ActualStatus: tc.status})

@@ -40,7 +40,7 @@ func TestCLISilentHandshakeCleanup(t *testing.T) {
 	if packaged := os.Getenv("VASTLY_TEST_PACKAGED_CLI"); packaged != "" {
 		binary = packaged
 	}
-	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages", "hangup"} {
+	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages", "hangup", "crash"} {
 		t.Run(stage, func(t *testing.T) { interruptSSH(t, binary, stage) })
 	}
 }
@@ -264,6 +264,53 @@ func interruptSSH(t *testing.T, binary, stage string) {
 	case <-connected:
 	case <-ctx.Done():
 		t.Fatal("no SSH connection")
+	}
+	if stage == "crash" {
+		// A second up must not rent or disturb the owner. After a hard kill the
+		// OS releases the lock, and only an explicit down may delete the rental.
+		run := func(want string, fails bool, args ...string) {
+			t.Helper()
+			out, err := command(args...).CombinedOutput()
+			if (err != nil) != fails || ctx.Err() != nil || !strings.Contains(string(out), want) {
+				t.Fatalf("%v: %v\n%s", args, err, out)
+			}
+		}
+		second := []string{"up", "qwen2.5-coder-7b", "--yes"}
+		holder := fmt.Sprintf("up pid %d", up.Process.Pid)
+		run(holder, true, second...)
+		run(holder, false, "status")
+		if err := up.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		state := filepath.Join(cfg, "state.json")
+		saved, err := os.ReadFile(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run("yes (recorded lease)", true, second...)
+		run("0.42", false, "ls")
+		// Losing the journal must not allow a duplicate either.
+		if err := os.Remove(state); err != nil {
+			t.Fatal(err)
+		}
+		run("1 managed instance(s) already exist", true, second...)
+		if err := os.WriteFile(state, saved, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		if creates != 1 || deletes != 0 || active == nil {
+			t.Errorf("before down: creates=%d deletes=%d", creates, deletes)
+		}
+		mu.Unlock()
+		run("destroyed 55", false, "down")
+		run("no active instances", false, "ls")
+		mu.Lock()
+		defer mu.Unlock()
+		if creates != 1 || deletes != 1 || active != nil || verified < 2 {
+			t.Fatalf("after down: creates=%d deletes=%d", creates, deletes)
+		}
+		return
 	}
 	// Another application owns these values. A failed startup did not write
 	// them and must leave them intact even when the rental is gone.

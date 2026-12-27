@@ -12,6 +12,11 @@ Document the command in the README and add a fixture with a local stub client.
 The foreground `vastly up` process owns the SSH tunnel. A connector runs in
 another terminal while that process is alive.
 
+The operating system lock on `session.lock` decides whether a session is active.
+Its content names the last holder for error messages. Never infer liveness from
+a stored PID and never signal one. `down` stops a live session through its stop
+file. The lease journal `state.json` is separate and outlives the process.
+
 ## Local verification
 
 Use a disposable config directory and synthetic provider responses. Keep real

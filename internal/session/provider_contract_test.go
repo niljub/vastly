@@ -103,7 +103,7 @@ func TestDocumentedCreateReplies(t *testing.T) {
 }
 
 // down --all must reach the same guarded recovery as down. Only a lease that
-// was ready or already deleting may be cleared when its instance is gone.
+// was ready, already deleting or listed before may be cleared when its instance is gone.
 func TestDownAllRecoversVanishedLease(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -114,8 +114,9 @@ func TestDownAllRecoversVanishedLease(t *testing.T) {
 		{"ready", State{InstanceID: 55, Ready: true}, 404, true},
 		{"deletion pending", State{InstanceID: 55, Deleting: true}, 404, true},
 		{"detail unavailable", State{InstanceID: 55, Ready: true}, 502, false},
-		{"never ready", State{InstanceID: 55}, 404, false},
-		{"label only", State{Ready: true}, 404, false},
+		{"crashed before ready", State{InstanceID: 55, Seen: true}, 404, true},
+		{"never listed", State{InstanceID: 55}, 404, false},
+		{"label only", State{Ready: true, Seen: true}, 404, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("VASTLY_CONFIG_DIR", t.TempDir())

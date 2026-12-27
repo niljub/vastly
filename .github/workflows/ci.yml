@@ -75,7 +75,7 @@ jobs:
           ./vastly.exe models
           go test -count=1 ./cmd/vastly
           go test -count=1 ./internal/envfile -run '^TestOwned'
-          go test -count=1 ./internal/session -run '^Test(StopRequestFileInterruptsLease|DownWithoutSessionLeavesEnv|PlainDownRefusesTwoMatches)$'
+          go test -count=1 ./internal/session -run '^Test(StopRequestFileInterruptsLease|DownWithoutSessionLeavesEnv|PlainDownRefusesTwoMatches|ConcurrentUpRentsOnce|StalePIDFilesAreOnlyDiagnostic|LockRecordsHolder)$'
 
   runtime-images:
     runs-on: ubuntu-24.04

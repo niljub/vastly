@@ -22,6 +22,9 @@ func TestLaunchPayloadPinsImage(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.WriteHeader(http.StatusUnauthorized)
 	})
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"instances":[]}`))
+	})
 	srv := serializedProvider(mux)
 	defer srv.Close()
 	rt := &Runtime{Vast: vast.New(srv.URL, "fixture-key"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}

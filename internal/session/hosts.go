@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	"github.com/niljub/vastly/internal/config"
@@ -124,45 +123,4 @@ func SlowHostIDs(minMBps float64) (machines, hosts map[int64]bool, measured map[
 		}
 	}
 	return machines, hosts, measured
-}
-
-func pidPath() (string, error) {
-	dir, err := config.Dir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "up.pid"), nil
-}
-
-func WritePID() error {
-	if _, err := config.EnsureDir(); err != nil {
-		return err
-	}
-	if err := clearStop(); err != nil {
-		return err
-	}
-	path, err := pidPath()
-	if err != nil {
-		return err
-	}
-	record := strconv.Itoa(os.Getpid())
-	if token := processIdentity(os.Getpid()); token != "" {
-		record += " " + token
-	}
-	return atomicWrite(path, []byte(record+"\n"))
-}
-
-func ClearPID() error {
-	if err := clearStop(); err != nil {
-		return err
-	}
-	path, err := pidPath()
-	if err != nil {
-		return err
-	}
-	err = os.Remove(path)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	return err
 }

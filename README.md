@@ -38,7 +38,7 @@ It requires an active Vastly session. It excludes provider and model-host keys
 from the child environment and leaves client configuration untouched.
 
 Press **Ctrl-C** in the first terminal or run `./vastly down` in the second.
-Check `./vastly status` and confirm teardown in the Vast console if uncertain.
+Check `./vastly ls` and confirm teardown in the Vast console if uncertain.
 
 ## Choosing a model and host
 
@@ -97,8 +97,16 @@ print a command instead of calling a tool.
 
 - One foreground session owns a lock in the user configuration directory.
   Keep `VASTLY_CONFIG_DIR` consistent if you override it. A second `up` cannot
-  take over a running session. After a crash, inspect `vastly status` first.
-  `up MODEL --replace-id ID` explicitly authorizes deletion of a verified
+  take over a running session. The operating system releases the lock when the
+  process ends, even after a crash. The PID in `session.lock` is diagnostic only.
+- `vastly ls` lists every active instance on the account with its ID, status,
+  hourly rate and whether Vastly manages it, meaning its label starts with
+  `vastly-`. Stopped instances are included because storage can still be billed.
+- `up` stops before renting if any managed instance, recorded lease or pending
+  cleanup exists, or if the instance list cannot be read completely. It shows
+  the instances and deletes nothing. Destroy one with `vastly down` or
+  `vastly down ID`, or replace the recorded lease as follows.
+- `up MODEL --replace-id ID` explicitly authorizes deletion of a verified
   recorded instance with no live local owner. **Deletion happens before you
   confirm the next offer.** Declining that offer cannot restore the old instance.
 - An interrupted create or unverified deletion can leave a billable instance.
@@ -106,10 +114,10 @@ print a command instead of calling a tool.
   inspect the recorded ID or label in the console, and retry `vastly down`.
   Use `vastly down ID` to recover an individual target independently. Never
   delete recovery files to force a new rental.
-- If a rental that was ready, or that was already being deleted, has since
-  disappeared, `down` and `down --all` clear its record only after Vast returns
-  404 for its ID and two consecutive complete inventories omit it. Other
-  invisible records stay unresolved.
+- If a rental that Vast has shown at least once has since disappeared, `down`
+  and `down --all` clear its record only after Vast returns 404 for its ID and
+  two consecutive complete inventories omit it. Other invisible records,
+  including every record without an ID, stay unresolved.
 - `vastly down --all` can affect **every matching Vastly instance on the
   account**, including other projects. Review the targets before confirming.
   `down --all --yes` skips that prompt.

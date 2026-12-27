@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync/atomic"
 	"testing"
 
@@ -32,13 +31,6 @@ func TestRecoveryAfterOwnerExit(t *testing.T) {
 	defer srv.Close()
 	rt := Runtime{Vast: vast.New(srv.URL, "fixture")}
 	if err := Save(&State{Account: rt.account(), Owner: "old-owner", InstanceID: 55, Label: "vastly-old", Ready: true}); err != nil {
-		t.Fatal(err)
-	}
-	if processIdentity(os.Getpid()) == "" {
-		t.Skip("requires Linux process start ticks")
-	}
-	p, _ := pidPath()
-	if err := os.WriteFile(p, []byte(fmt.Sprintf("%d 0", os.Getpid())), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Down(false); err != nil {

@@ -22,19 +22,18 @@ func (st *State) endpoint() envfile.Endpoint {
 // surviving a crash is not a running local tunnel.
 func CurrentEndpoint() (envfile.Endpoint, error) {
 	var empty envfile.Endpoint
-	unlock, err := acquire("session")
-	if err == nil {
-		unlock()
-		return empty, errors.New("no active session; run vastly up first")
-	}
-	if !errors.Is(err, errBusy) {
+	_, active, err := activeUp()
+	if err != nil {
 		return empty, err
+	}
+	if !active {
+		return empty, errors.New("no active session; run vastly up first")
 	}
 	st, err := Load()
 	if err != nil {
 		return empty, err
 	}
-	if st == nil || !st.Ready || st.Owner == "" || st.Deleting || st.InstanceID <= 0 || st.EnvPath == "" || st.Model == "" || st.APIKey == "" || !upProcessAlive() || stopRequested(st.Owner) || st.LocalPort <= 0 || st.LocalPort > 65535 || st.BaseURL != fmt.Sprintf("http://127.0.0.1:%d/v1", st.LocalPort) {
+	if st == nil || !st.Ready || st.Owner == "" || st.Deleting || st.InstanceID <= 0 || st.EnvPath == "" || st.Model == "" || st.APIKey == "" || stopRequested(st.Owner) || st.LocalPort <= 0 || st.LocalPort > 65535 || st.BaseURL != fmt.Sprintf("http://127.0.0.1:%d/v1", st.LocalPort) {
 		return empty, errors.New("local endpoint is not ready; check vastly status")
 	}
 	return st.endpoint(), nil
@@ -170,8 +169,14 @@ func (rt *Runtime) remove(t target, retry bool, secret string, persist func(targ
 	return verifyAbsent(ctx, c, t)
 }
 
+// Absence proves nothing until Vast has shown the instance once. A create
+// reply alone can be contradictory, or ahead of the inventory.
+func (st *State) recoverable() bool {
+	return st.InstanceID != 0 && (st.Seen || st.Ready || st.Deleting)
+}
+
 func (rt *Runtime) destroyRecorded(st *State) error {
-	err := rt.remove(target{ID: st.InstanceID, Label: st.Label}, st.Deleting || st.Ready, st.APIKey, func(t target) error {
+	err := rt.remove(target{ID: st.InstanceID, Label: st.Label}, st.recoverable(), st.APIKey, func(t target) error {
 		st.InstanceID = t.ID
 		st.Deleting = true
 		st.Ready = false
@@ -199,12 +204,12 @@ func (rt *Runtime) DownID(all bool, wantID int64) error {
 	if wantID < 0 || (all && wantID != 0) {
 		return errors.New("choose an instance ID or --all")
 	}
-	done, err := acquire("down")
+	done, err := acquire("down", "down")
 	if err != nil {
 		return err
 	}
 	defer done()
-	unlock, err := acquire("session")
+	unlock, err := acquire("session", "down")
 	if errors.Is(err, errBusy) {
 		if all {
 			return errors.New("stop the active session with vastly down before --all")
@@ -215,9 +220,6 @@ func (rt *Runtime) DownID(all bool, wantID int64) error {
 		return err
 	}
 	defer unlock()
-	if upProcessAlive() {
-		return errors.New("a previous up process may still be active; stop it first")
-	}
 	st, err := rt.recorded()
 	if err != nil {
 		return err
@@ -228,8 +230,8 @@ func (rt *Runtime) DownID(all bool, wantID int64) error {
 	return rt.downTargets(all, wantID, st)
 }
 
-// Only ask the matching foreground owner to stop. A PID can be recycled,
-// and a concurrent down must never race the owner's cleanup.
+// Only ask the matching foreground owner to stop, through its stop file. A PID
+// can be recycled, so it is never signalled. A concurrent down must never race the owner's cleanup.
 func (rt *Runtime) stopOwner(wantID int64) error {
 	st, err := rt.recorded()
 	if err != nil {
@@ -258,7 +260,7 @@ func (rt *Runtime) stopOwner(wantID int64) error {
 		return err
 	}
 	for {
-		unlock, err := acquire("session")
+		unlock, err := acquire("session", "down")
 		if err == nil {
 			defer unlock()
 			if remaining, err := rt.recorded(); err != nil || remaining != nil {
@@ -312,7 +314,7 @@ func (rt *Runtime) downTargets(all bool, wantID int64, st *State) error {
 		switch {
 		case row != nil:
 			recordedID = row.ID
-		case st.InstanceID != 0 && (st.Ready || st.Deleting):
+		case st.recoverable():
 			// destroyRecorded still requires a detail 404 and repeated absence.
 			recordedID = st.InstanceID
 			targets[recordedID] = st.Label

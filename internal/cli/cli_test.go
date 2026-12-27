@@ -96,6 +96,9 @@ func TestPriceDryRunWithMocks(t *testing.T) {
 			{ID: 2, GPUName: "A100", GPURAM: 81920, GPUTotalRAM: 81920, GPUMemBW: 1555, NumGPUs: 1, DPHTotal: 0.95, DLPerf: 80, DiskSpace: 200, CUDAMaxGood: 12.9, ComputeCap: 800, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 1500, Rentable: true},
 		}})
 	})
+	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"instances":[]}`))
+	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	t.Setenv("VASTLY_VAST_URL", srv.URL)

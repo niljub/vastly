@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -226,20 +225,14 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	if !strings.HasSuffix(strings.ToLower(path), ".env") {
 		return errors.New("choose an endpoint file ending in .env")
 	}
-	unlock, err := acquire("session")
+	unlock, err := acquire("session", "up")
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	if upProcessAlive() {
-		return fmt.Errorf("a previous up process may still be active; check vastly status before retrying")
-	}
 	previous, err := rt.recorded()
 	if err != nil {
 		return err
-	}
-	if previous != nil && (opt.ReplaceID == 0 || opt.ReplaceID != previous.InstanceID) {
-		return fmt.Errorf("recorded lease %s (id %d) is unresolved; run vastly status and vastly down before renting again", previous.Label, previous.InstanceID)
 	}
 	if previous == nil && opt.ReplaceID != 0 {
 		return errors.New("replacement ID does not match a recorded lease")
@@ -248,22 +241,22 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	if err != nil {
 		return err
 	}
-	if len(pending.Pending) > 0 {
-		return fmt.Errorf("unresolved cleanup for %v; run vastly down <id> first", pending.Pending)
+	if err := clearStop(); err != nil {
+		return err
+	}
+	defer func() { _ = clearStop() }()
+	lease, stop := rt.beginLease()
+	defer stop()
+	startup, cancel := context.WithTimeout(lease.ctx, opt.Timeout)
+	defer cancel()
+	if err := rt.refuseExisting(startup, previous, pending, opt.ReplaceID); err != nil {
+		return err
 	}
 	if previous == nil {
 		if err := envfile.CheckAvailable(path); err != nil {
 			return err
 		}
 	}
-	if err := WritePID(); err != nil {
-		return err
-	}
-	defer func() { _ = ClearPID() }()
-	lease, stop := rt.beginLease()
-	defer stop()
-	startup, cancel := context.WithTimeout(lease.ctx, opt.Timeout)
-	defer cancel()
 	m, err := hf.Prepare(startup, opt.Model, opt.Backend, opt.Context, opt.DiskGB)
 	if err != nil {
 		return err
@@ -723,6 +716,12 @@ func (rt *Runtime) checkTerms(st *State) (*vast.Instance, error) {
 	if i.Label != st.Label {
 		return nil, fmt.Errorf("%w: label mismatch for %d", vast.ErrInventory, st.InstanceID)
 	}
+	if !st.Seen {
+		st.Seen = true
+		if err := Save(st); err != nil {
+			return nil, err
+		}
+	}
 	if !validRate(i.DPHTotal) || i.DPHTotal > st.Quote {
 		return nil, fmt.Errorf("instance %d returned missing or above-quote rate $%g/hr (agreed $%g/hr)", i.ID, i.DPHTotal, st.Quote)
 	}
@@ -918,6 +917,13 @@ func (rt *Runtime) Status() error {
 		fmt.Fprintf(rt.out(), "warning: unresolved cleanup %v; check the Vast console\n", journal.Pending)
 	}
 
+	holder, active, err := activeUp()
+	if err != nil {
+		return err
+	}
+	if active {
+		fmt.Fprintf(rt.out(), "active session: %s\n", holder)
+	}
 	n := 0
 	now := time.Now()
 	for _, inst := range list {
@@ -939,7 +945,7 @@ func (rt *Runtime) Status() error {
 			if st.Quote > 0 {
 				fmt.Fprintf(rt.out(), "  initial quote $%g/hr\n", st.Quote)
 			}
-			if st.Ready && !st.Deleting && upProcessAlive() {
+			if st.Ready && !st.Deleting && active {
 				fmt.Fprintf(rt.out(), "  endpoint %s  model %s\n", st.BaseURL, st.Model)
 			}
 		}
@@ -951,35 +957,10 @@ func (rt *Runtime) Status() error {
 		fmt.Fprintf(rt.out(), "no vastly instances\n")
 		return nil
 	}
-	if !upProcessAlive() {
+	if !active {
 		fmt.Fprintf(rt.out(), "warning: no running local up process; a vastly instance may be orphaned. Run vastly down.\n")
 	}
 	return nil
-}
-
-func upProcessAlive() bool {
-	path, err := pidPath()
-	if err != nil {
-		return false
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	fields := strings.Fields(string(b))
-	if len(fields) == 0 {
-		return false
-	}
-	pid, _ := strconv.Atoi(fields[0])
-	if len(fields) == 2 {
-		if current := processIdentity(pid); current != "" && current != fields[1] {
-			return false
-		}
-	}
-	if pid <= 0 {
-		return false
-	}
-	return processAlive(pid)
 }
 
 func randomKey() (string, error) {
