@@ -43,8 +43,8 @@ Status — partial.
   Evidence: TestCreateWithoutIDDoesNotRentReplacement; CLI cases conflict-200, conflict-409 and accepted-409.
 - [x] No replacement create before confirmed absence of the prior rental; only retry definitive offer-specific refusals.
   Evidence: TestDocumentedCreateReplies uses the documented 400, 404, 410 and 429 bodies. TestFailedCleanupDoesNotRentReplacement. TestUpStopsBeforeRentingWhenSomethingExists and TestIncompleteInventoryStopsUpAndList cover the inventory check before the first create.
-- [ ] Honor provider rate limits; use a single bounded attempt/deadline policy.
-  Open: a 429 on create is never retried, but a 429 while polling ends startup without honoring the limit.
+- [x] Honor provider rate limits; use a single bounded attempt/deadline policy.
+  Evidence: a 429 on create is never retried. Polling and cleanup honor `Retry-After` within 120 seconds. TestRetryHonorsRetryAfterAndGrace.
 - [x] Fixtures prove no duplicate create on unresolved cleanup, timeout, malformed success, 429 or lost response.
   Evidence: TestDocumentedCreateReplies covers a timeout, a dropped connection, a truncated success and 429, each followed by a second up. TestFailedCleanupDoesNotRentReplacement.
 
@@ -283,6 +283,7 @@ The two-build comparison failed under umasks 022 and 077 before archive modes we
 - A vanished lease is cleared only if Vast had shown it to the same account, the detail call returns 200 with `"instances": null`, and two complete inventories contain neither its ID nor its label. A listed row with status `destroyed` still counts as present. 401, 403, 404 (including the `auth_error` Vast sends for an invalid key), 429, 5xx and malformed replies are unknown.
 - internal/vasttest holds the exact replies observed read-only on 2026-12-27 for destroyed contracts, an empty account, an invalid key and a missing key. TestUnresolvedRecoveryNeverRentsAgain, TestDownAllRecoversVanishedLease, TestAuthFailuresAreNeverAbsence and the CLI cases vanished and invalid-key use them.
 - Not verified against the real API: a v1 inventory with instances or with more than one page, and the DELETE reply for a contract that is already gone. Both follow the documentation or stay conservative.
-- Accepted limits for 1.0: the inventory check and create are not atomic across machines or configuration directories. A managed instance started elsewhere on the account also blocks `up`. A lease whose create reply was lost and whose label never appears has no command to discard it.
+- Accepted limits for 1.0: the inventory check and create are not atomic across machines or configuration directories. A managed instance started elsewhere on the account also blocks `up`. A lease whose create reply was lost and whose label never appears can only be discarded by hand with `down --forget`.
 - The serving phase runs against internal/mockssh, a loopback SSH host that forwards to a fake model server. Only the 30-second interval is shortened in tests. It exposed one defect, now fixed: stopping during a check reported a heartbeat failure instead of an interruption. Cleanup was correct in both cases.
-- Observed behavior, unchanged: a live session ends after two consecutive failed provider checks about 250 ms apart, on a single 429, or when one heartbeat gets no reply within 5 seconds.
+- Transient failures (429, 5xx, network and SSH errors) get 120 seconds during startup, serving and cleanup, with delays from 1 to 15 seconds and `Retry-After` honored. A malformed reply gets three retries. The tunnel reconnects on the same local port. A wrong instance, a rate above the quote, a rejected key, `down` and an interrupt stop at once. TestLiveSessionRecoversFromOutage, TestLiveSessionStopsAtOnceDuringOutage, TestCleanupSurvivesTransientFailures, TestRetryHonorsRetryAfterAndGrace, TestDownDuringReplacementStopsUp.
+- `down --forget` drops the lease record only after a complete inventory and the detail call show no such instance and the user types the label. It never sends a write and nothing calls it automatically. TestForgetNeedsAbsenceAndTypedConfirmation.

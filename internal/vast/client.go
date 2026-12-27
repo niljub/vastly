@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -234,6 +235,9 @@ func IsAmbiguousCreate(err error) bool {
 // silently turn a live contract into a different (zero) contract.
 var ErrInventory = errors.New("invalid instance inventory")
 
+// ErrIdentity is a reply about a different instance than the requested one.
+var ErrIdentity = fmt.Errorf("%w: wrong instance", ErrInventory)
+
 // ErrNoInstance is a successful detail reply without an instance. Vast sends
 // it for destroyed and unknown IDs alike, so it needs corroboration.
 var ErrNoInstance = fmt.Errorf("%w: no instance with this ID", ErrInventory)
@@ -311,7 +315,7 @@ func (c *Client) GetInstance(id int64) (*Instance, error) {
 		return nil, err
 	}
 	if list[0].ID != id {
-		return nil, fmt.Errorf("%w: requested %d but received %d", ErrInventory, id, list[0].ID)
+		return nil, fmt.Errorf("%w: requested %d but received %d", ErrIdentity, id, list[0].ID)
 	}
 	return &list[0], nil
 }
@@ -429,6 +433,8 @@ type HTTPError struct {
 	Code   string // Provider error code. A create reply must also be well formed.
 	Status int
 	Msg    string
+
+	RetryAfter time.Duration
 }
 
 // Vast answers a missing key with 403 and an invalid one with 404.
@@ -672,9 +678,20 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 			Error string `json:"error"`
 		}
 		_ = json.Unmarshal(raw, &info)
-		return nil, &HTTPError{Status: resp.StatusCode, Msg: msg, Code: info.Error}
+		return nil, &HTTPError{Status: resp.StatusCode, Msg: msg, Code: info.Error, RetryAfter: retryAfter(resp.Header.Get("Retry-After"))}
 	}
 	return raw, nil
+}
+
+// retryAfter accepts both standard forms, seconds or a date.
+func retryAfter(value string) time.Duration {
+	if seconds, err := strconv.ParseInt(value, 10, 32); err == nil {
+		return max(0, time.Duration(seconds)*time.Second)
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(0, time.Until(at))
+	}
+	return 0
 }
 
 func LabelFor(id string) string {

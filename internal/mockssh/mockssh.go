@@ -55,14 +55,20 @@ func Start(target string, exec func(string) int) (*Host, error) {
 	return h, nil
 }
 
-// Close drops every connection, as a lost host would.
+// Close drops every connection for good, as a lost host would.
 func (h *Host) Close() {
 	_ = h.listener.Close()
+	h.Drop()
+}
+
+// Drop ends the current connections. New ones are still accepted.
+func (h *Host) Drop() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, conn := range h.conns {
 		_ = conn.Close()
 	}
+	h.conns = nil
 }
 
 func (h *Host) serve(conn net.Conn, config *ssh.ServerConfig) {

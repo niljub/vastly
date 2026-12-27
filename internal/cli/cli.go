@@ -479,7 +479,7 @@ func statusCmd() *cobra.Command {
 }
 
 func downCmd() *cobra.Command {
-	var all, yes bool
+	var all, yes, forget bool
 	cmd := &cobra.Command{
 		Use:   "down [id]",
 		Short: "Destroy the current vastly instance (or all with --all)",
@@ -497,6 +497,13 @@ func downCmd() *cobra.Command {
 				}
 				id = n
 			}
+			if forget {
+				if all || yes || id != 0 {
+					return fmt.Errorf("--forget takes no ID and cannot be combined with --all or --yes")
+				}
+				rt.Stdin, rt.Stdout, rt.Stderr = cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()
+				return rt.Forget()
+			}
 			if !yes {
 				rt.ConfirmAll = func(ids []int64) error {
 					fmt.Fprintf(cmd.OutOrStdout(), "destroy all these instances %v? [y/N] ", ids)
@@ -513,6 +520,7 @@ func downCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&yes, "yes", false, "confirm --all without prompting")
 	cmd.Flags().BoolVar(&all, "all", false, "destroy every instance labeled vastly-*")
+	cmd.Flags().BoolVar(&forget, "forget", false, "drop the lease record without destroying anything, after checking the Vast console")
 	return cmd
 }
 

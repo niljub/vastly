@@ -370,3 +370,15 @@ func TestGooseEnvDropsProviderCredentials(t *testing.T) {
 		t.Fatalf("child environment: %s", got)
 	}
 }
+
+func TestForgetStandsAlone(t *testing.T) {
+	t.Setenv("VASTLY_CONFIG_DIR", t.TempDir())
+	t.Setenv("VAST_API_KEY", "test-key")
+	for _, args := range [][]string{{"55"}, {"--all"}, {"--yes"}} {
+		root := newRoot("test")
+		root.SetArgs(append([]string{"down", "--forget"}, args...))
+		if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "--forget") {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+}

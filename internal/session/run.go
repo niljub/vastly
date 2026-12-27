@@ -10,7 +10,6 @@ import (
 	"io"
 	"maps"
 	"math"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -272,6 +271,11 @@ func (rt *Runtime) Up(opt UpOptions) error {
 		if err := startup.Err(); err != nil {
 			return err
 		}
+		// From here on this process owns the lease, so down can stop it.
+		previous.Owner = lease.owner
+		if err := Save(previous); err != nil {
+			return err
+		}
 		if err := rt.destroyRecorded(previous); err != nil {
 			return err
 		}
@@ -469,15 +473,32 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 		_ = client.Close()
 		return err
 	}
-	defer func() { _ = tunnel.Close() }()
+	conn := &link{tunnel: tunnel}
+	defer func() { _ = conn.tunnel.Close() }()
 	_, port, err := splitHostPort(tunnel.Local)
 	if err != nil {
 		return err
 	}
+	conn.connect = func(ctx context.Context) (*sshx.Tunnel, error) {
+		client, err := sshx.DialContext(ctx, st.SSHHost, st.SSHPort, "root", kp.Signer, 8*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		again, err := sshx.StartTunnel(client, port, st.RemotePort)
+		if err != nil {
+			_ = client.Close()
+			return nil, err
+		}
+		if again.Local != tunnel.Local {
+			_ = again.Close()
+			return nil, fmt.Errorf("local port %d is in use", port)
+		}
+		return again, nil
+	}
 	st.LocalPort = port
 	st.BaseURL = "http://" + tunnel.Local + "/v1"
 	fmt.Fprintln(rt.out(), "waiting for /v1/models ...")
-	if err := rt.waitHealthy(ctx, st, opt, tunnel, stall, offer); err != nil {
+	if err := rt.waitHealthy(ctx, st, opt, conn, stall, offer); err != nil {
 		return err
 	}
 	if err := ConfirmReadyContext(ctx, st.BaseURL, st.APIKey, st.Model); err != nil {
@@ -503,7 +524,7 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 		}
 	}
 	select {
-	case <-tunnel.Done():
+	case <-conn.tunnel.Done():
 		return errors.New("SSH tunnel lost before readiness")
 	default:
 	}
@@ -525,7 +546,7 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 		return err
 	}
 	select {
-	case <-tunnel.Done():
+	case <-conn.tunnel.Done():
 		return errors.New("SSH tunnel lost while saving endpoint")
 	default:
 	}
@@ -552,52 +573,27 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 		select {
 		case <-lifetime.Done():
 			return ended(nil)
-		case <-tunnel.Done():
-			return ended(errors.New("SSH tunnel lost; stopping rental"))
+		case <-conn.tunnel.Done():
 		case <-t.C:
-			if err := checkRunningWithRetry(lifetime, func() error {
-				_, err := sshx.RunContext(lifetime, client, "touch /tmp/vastly-heartbeat", 5*time.Second)
-				return err
-			}, func(error) bool {
-				select {
-				case <-tunnel.Done():
-					return false
-				default:
-					return true
-				}
-			}); err != nil {
-				return ended(fmt.Errorf("heartbeat failed: %w", err))
-			}
-			// Startup may have expired. Use the foreground lifetime to recheck
-			// identity and billing, without letting a hung request starve the watchdog.
+		}
+		// Check identity and billing first. Those end the session at once, even
+		// while SSH is down. Startup may have expired, so use the foreground lifetime.
+		err := rt.retry(lifetime, func() error {
 			checkCtx, cancel := context.WithTimeout(lifetime, 10*time.Second)
+			defer cancel()
 			active := *rt
 			active.Vast = rt.Vast.WithContext(checkCtx)
-			err := checkRunningWithRetry(checkCtx, func() error { _, err := active.checkTerms(st); return err }, transientTerms)
-			cancel()
-			if err != nil {
-				return ended(fmt.Errorf("cannot verify running rental: %w", err))
+			if _, err := active.checkTerms(st); err != nil {
+				return fmt.Errorf("cannot verify running rental: %w", err)
 			}
+			return conn.beat(lifetime)
+		})
+		if err != nil {
+			return ended(err)
 		}
 	}
 }
 
-// Retry once while the lease is live. Ownership and price errors are definitive.
-func checkRunningWithRetry(ctx context.Context, check func() error, retry func(error) bool) error {
-	err := check()
-	if err == nil || !retry(err) {
-		return err
-	}
-	if err := wait(ctx, 250*time.Millisecond); err != nil {
-		return err
-	}
-	return check()
-}
-func transientTerms(err error) bool {
-	var api *vast.HTTPError
-	var network net.Error
-	return (errors.As(err, &api) && api.Status >= 500) || errors.As(err, &network)
-}
 func servedName(m catalog.Model) string {
 	if m.Backend == backend.VLLM {
 		return m.Repo
@@ -725,7 +721,7 @@ func (rt *Runtime) checkTerms(st *State) (*vast.Instance, error) {
 		return nil, err
 	}
 	if i.Label != st.Label {
-		return nil, fmt.Errorf("%w: label mismatch for %d", vast.ErrInventory, st.InstanceID)
+		return nil, fmt.Errorf("%w: label mismatch for %d", vast.ErrIdentity, st.InstanceID)
 	}
 	if !st.Seen {
 		st.Seen = true
@@ -761,17 +757,22 @@ func (rt *Runtime) checkInstance(st *State) (*vast.Instance, error) {
 func (rt *Runtime) waitRunning(ctx context.Context, st *State, stall *StallWatch, verbose bool) (*vast.Instance, error) {
 	prog := newProgressPrinter(rt.out())
 	defer prog.done()
+	failing := outage{out: rt.err()}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		inst, err := rt.checkInstance(st)
 		if err != nil {
-			var apiErr *vast.HTTPError
-			if !errors.Is(err, vast.ErrNoInstance) && (!errors.As(err, &apiErr) || apiErr.Status < 500) {
-				return nil, err
+			// A new contract may not be visible yet.
+			if !errors.Is(err, vast.ErrNoInstance) {
+				if err := failing.pause(ctx, err); err != nil {
+					return nil, err
+				}
+				continue
 			}
 		} else {
+			failing.over()
 			if strings.EqualFold(inst.ActualStatus, "running") {
 				prog.line("image: running", true)
 				return inst, nil
@@ -788,7 +789,7 @@ func (rt *Runtime) waitRunning(ctx context.Context, st *State, stall *StallWatch
 	}
 }
 
-func (rt *Runtime) waitHealthy(ctx context.Context, st *State, opt UpOptions, tunnel *sshx.Tunnel, stall *StallWatch, offer vast.Offer) error {
+func (rt *Runtime) waitHealthy(ctx context.Context, st *State, opt UpOptions, conn *link, stall *StallWatch, offer vast.Offer) error {
 	prog := newProgressPrinter(rt.out())
 	defer prog.done()
 	total := catalog.DownloadBytes(opt.Model)
@@ -800,29 +801,31 @@ func (rt *Runtime) waitHealthy(ctx context.Context, st *State, opt UpOptions, tu
 	if maxETA <= 0 {
 		maxETA = 25 * time.Minute
 	}
-	client := tunnel.Client()
+	failing := outage{out: rt.err()}
 	duFailed := false
 	loading := false
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-tunnel.Done():
-			return errors.New("SSH tunnel lost during startup")
 		default:
 		}
 		inst, err := rt.checkInstance(st)
-		if err != nil {
-			return err
+		if err == nil {
+			err = conn.beat(ctx)
 		}
+		if err != nil {
+			if err := failing.pause(ctx, err); err != nil {
+				return err
+			}
+			continue
+		}
+		failing.over()
 		if !strings.EqualFold(inst.ActualStatus, "running") {
 			rt.showPull(prog, inst, opt.Verbose)
 			if stalled, reason := stall.Observe(time.Now(), inst.ActualStatus, inst.StatusMsg); stalled {
 				return pullStallError{Reason: reason}
 			}
-		}
-		if _, err := sshx.RunContext(ctx, client, "touch /tmp/vastly-heartbeat", 5*time.Second); err != nil {
-			return fmt.Errorf("startup heartbeat failed: %w", err)
 		}
 		probeErr := WaitModelsOnceContext(ctx, st.BaseURL, st.APIKey, st.Model)
 		if probeErr == nil && strings.EqualFold(inst.ActualStatus, "running") {
@@ -832,7 +835,7 @@ func (rt *Runtime) waitHealthy(ctx context.Context, st *State, opt UpOptions, tu
 			return ctx.Err()
 		}
 		if !duFailed && total > 0 {
-			n, err := measureDownload(ctx, client)
+			n, err := measureDownload(ctx, conn.tunnel.Client())
 			if err != nil {
 				duFailed = true
 				prog.line("download progress unavailable; waiting for /v1/models", true)

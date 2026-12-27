@@ -64,29 +64,27 @@ func (t target) match(list []vast.Instance) (*vast.Instance, error) {
 }
 
 func (rt *Runtime) verifyGone(id int64) error {
-	ctx, cancel := context.WithTimeout(context.Background(), verifyGoneWait)
+	ctx, cancel := context.WithTimeout(context.Background(), transientGrace+verifyGoneWait)
 	defer cancel()
-	return verifyAbsent(ctx, rt.Vast.WithContext(ctx), target{ID: id})
+	return rt.verifyAbsent(ctx, rt.Vast.WithContext(ctx), target{ID: id})
 }
 
 // A successful DELETE only acknowledges a request. Two consecutive complete
 // inventories without the ID and the label must corroborate it.
-func verifyAbsent(ctx context.Context, c *vast.Client, t target) error {
+func (rt *Runtime) verifyAbsent(ctx context.Context, c *vast.Client, t target) error {
 	absent := 0
-	for transient := 0; ; {
+	var present time.Time // since when it has been listed without an outage
+	failing := outage{out: rt.err()}
+	for {
 		list, err := c.ListInstances()
 		if err != nil {
-			var apiErr *vast.HTTPError
-			if transient >= 2 || !errors.As(err, &apiErr) || apiErr.Status < 500 {
-				return err
-			}
-			transient++
-			absent = 0
-			if err := wait(ctx, time.Duration(transient)*100*time.Millisecond); err != nil {
+			absent, present = 0, time.Time{}
+			if err := failing.pause(ctx, err); err != nil {
 				return err
 			}
 			continue
 		}
+		failing.over()
 		missing := true
 		for _, row := range list {
 			if t.Label != "" && row.Label == t.Label && row.ID != t.ID {
@@ -101,23 +99,25 @@ func verifyAbsent(ctx context.Context, c *vast.Client, t target) error {
 			missing = false
 		}
 		if missing {
-			absent++
-			if absent == 2 {
+			if absent++; absent == 2 {
 				return nil
 			}
 		} else {
 			absent = 0
+			if present.IsZero() {
+				present = time.Now()
+			}
+			if time.Since(present) >= verifyGoneWait {
+				return fmt.Errorf("instance %d is still listed after deletion", t.ID)
+			}
 		}
-		delay := time.Second
-		if missing {
-			delay = 100 * time.Millisecond
-		}
-		if err := wait(ctx, delay); err != nil {
+		if err := wait(ctx, retryStep()); err != nil {
 			return fmt.Errorf("could not verify deletion of %d: %w", t.ID, err)
 		}
 	}
 }
 
+// initialInventory guards commands that protect no rental, so it fails quickly.
 func initialInventory(ctx context.Context, c *vast.Client) ([]vast.Instance, error) {
 	for attempt := 0; ; attempt++ {
 		list, err := c.ListInstances()
@@ -134,11 +134,11 @@ func initialInventory(ctx context.Context, c *vast.Client) ([]vast.Instance, err
 // Cleanup has its own bounded budget, including inventory, DELETE and
 // verification, even when startup was cancelled. Persist before every DELETE.
 func (rt *Runtime) remove(t target, retry bool, secret string, persist func(target) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), verifyGoneWait)
+	ctx, cancel := context.WithTimeout(context.Background(), transientGrace+verifyGoneWait)
 	defer cancel()
 	c := rt.Vast.WithContext(ctx, secret)
-	list, err := initialInventory(ctx, c)
-	if err != nil {
+	var list []vast.Instance
+	if err := rt.retry(ctx, func() (err error) { list, err = c.ListInstances(); return err }); err != nil {
 		return err
 	}
 	row, err := t.match(list)
@@ -150,7 +150,8 @@ func (rt *Runtime) remove(t target, retry bool, secret string, persist func(targ
 			return fmt.Errorf("recorded lease %q (id %d) is not visible", t.Label, t.ID)
 		}
 		// A 404 can be an authentication failure, so it is not evidence.
-		if _, err := c.GetInstance(t.ID); !errors.Is(err, vast.ErrNoInstance) {
+		err := rt.retry(ctx, func() error { _, err := c.GetInstance(t.ID); return err })
+		if !errors.Is(err, vast.ErrNoInstance) {
 			return fmt.Errorf("cannot confirm that %d is gone: %w", t.ID, cmp.Or(err, errors.New("still returned by Vast")))
 		}
 	} else {
@@ -159,12 +160,12 @@ func (rt *Runtime) remove(t target, retry bool, secret string, persist func(targ
 			return err
 		}
 		if !strings.EqualFold(row.ActualStatus, "destroyed") {
-			if err := c.DestroyInstance(t.ID); err != nil && !vast.IsGone(err) {
+			if err := rt.retry(ctx, func() error { return c.DestroyInstance(t.ID) }); err != nil && !vast.IsGone(err) {
 				return err
 			}
 		}
 	}
-	return verifyAbsent(ctx, c, t)
+	return rt.verifyAbsent(ctx, c, t)
 }
 
 // Absence proves nothing until Vast has shown the instance once to this same
@@ -238,22 +239,25 @@ func (rt *Runtime) stopOwner(wantID int64) error {
 	if st == nil || st.Owner == "" || (wantID != 0 && wantID != st.InstanceID) {
 		return errors.New("no matching foreground lease; check vastly status")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), verifyGoneWait+5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), transientGrace+verifyGoneWait+5*time.Second)
 	defer cancel()
 	c := rt.Vast.WithContext(ctx, st.APIKey)
-	list, err := c.ListInstances()
-	if err != nil {
-		return err
-	}
 	t := target{ID: st.InstanceID, Label: st.Label}
-	row, err := t.match(list)
-	if err != nil {
+	list, err := c.ListInstances()
+	switch {
+	case err == nil:
+		row, err := t.match(list)
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			return errors.New("foreground lease is not visible; interrupt the owning process and check the Vast console")
+		}
+		t.ID = row.ID
+	case !transient(err):
 		return err
+	default: // The owner checks the identity itself before it deletes anything.
 	}
-	if row == nil {
-		return errors.New("foreground lease is not visible; interrupt the owning process and check the Vast console")
-	}
-	t.ID = row.ID
 	if err := requestStop(st.Owner); err != nil {
 		return err
 	}
@@ -264,7 +268,7 @@ func (rt *Runtime) stopOwner(wantID int64) error {
 			if remaining, err := rt.recorded(); err != nil || remaining != nil {
 				return errors.New("session ended with unresolved cleanup; retry vastly down")
 			}
-			if err := verifyAbsent(ctx, c, t); err != nil {
+			if err := rt.verifyAbsent(ctx, c, t); err != nil {
 				return err
 			}
 			fmt.Fprintf(rt.out(), "stopped session; instance %d destroyed\n", t.ID)

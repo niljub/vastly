@@ -153,7 +153,7 @@ func sshPeer(t *testing.T, pin string) (*ssh.Client, <-chan ssh.NewChannel, func
 
 func TestFingerprintMismatch(t *testing.T) {
 	_, _, _, err := sshPeer(t, "SHA256:different")
-	if !errors.Is(err, errHostKey) {
+	if !errors.Is(err, ErrHostKey) {
 		t.Fatalf("want fingerprint rejection, got %v", err)
 	}
 }

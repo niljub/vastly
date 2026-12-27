@@ -82,7 +82,8 @@ type Tunnel struct {
 	shutdown sync.Once
 }
 
-var errHostKey = errors.New("SSH host fingerprint mismatch")
+// ErrHostKey means a different host answered.
+var ErrHostKey = errors.New("SSH host fingerprint mismatch")
 
 func hostKeyCallback() ssh.HostKeyCallback {
 	expected := strings.TrimSpace(os.Getenv("VASTLY_SSH_HOST_FINGERPRINT"))
@@ -92,7 +93,7 @@ func hostKeyCallback() ssh.HostKeyCallback {
 	}
 	return func(_ string, _ net.Addr, key ssh.PublicKey) error {
 		if ssh.FingerprintSHA256(key) != expected {
-			return errHostKey
+			return ErrHostKey
 		}
 		return nil
 	}
@@ -175,7 +176,7 @@ func WaitSSHContext(ctx context.Context, host string, port int, user string, sig
 		if err == nil {
 			return c, nil
 		}
-		if errors.Is(err, errHostKey) {
+		if errors.Is(err, ErrHostKey) {
 			return nil, err
 		}
 		last = err

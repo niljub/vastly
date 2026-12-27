@@ -52,6 +52,7 @@ func TestMain(m *testing.M) {
 		}
 	}))
 	_ = os.Setenv("VASTLY_HF_URL", srv.URL)
+	transientGrace = 600 * time.Millisecond
 	code := m.Run()
 	srv.Close()
 	os.Exit(code)

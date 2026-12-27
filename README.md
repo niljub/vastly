@@ -77,8 +77,12 @@ storage and other provider charges separately. The cap controls the hourly
 rental rate. It cannot limit total spend or prevent charges before an unexpected
 rate is detected. Vastly checks the reported rate after creation and attempts
 cleanup if it is missing or exceeds the individual quote. Every 30 seconds,
-it refreshes the heartbeat and checks the running contract. Failed checks
-can end a session. `status` reports estimates. Check provider
+it refreshes the heartbeat and checks the running contract. If Vast or the
+connection does not answer, Vastly keeps the rental for up to two minutes and
+reconnects on the same local port. **Billing continues meanwhile.** After that,
+or at once on a wrong instance, a rate above the quote, `down` or Ctrl-C, it
+destroys the rental. Cleanup retries for up to two minutes too, then keeps the
+lease for `vastly down`. `status` reports estimates. Check provider
 billing for actual charges.
 
 Interactive retries require confirmation. **`up --yes` authorizes the initial
@@ -121,6 +125,12 @@ print a command instead of calling a tool.
   and incomplete or inconsistent pages count as unknown. Other invisible
   records, including every record without an ID, stay unresolved, and `up`
   does not rent while one exists.
+- `vastly down --forget` is a last resort for a record that `down` cannot clear,
+  for example after the API key was replaced. Destroy the instance in the Vast
+  console first. The command shows the lease and the current instances, refuses
+  while a session runs or the instance is still visible, and asks you to type
+  `forget` and the label. **It destroys nothing. If the rental still exists, its
+  billing continues untracked.**
 - `vastly down --all` can affect **every matching Vastly instance on the
   account**, including other projects. Review the targets before confirming.
   `down --all --yes` skips that prompt.

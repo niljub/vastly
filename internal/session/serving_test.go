@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -48,6 +49,8 @@ type liveSession struct {
 	detailErrors, beatErrors int // failures left, negative means permanent
 	beatHangs                bool
 	hung                     int
+	detailStatus             int
+	wrongID                  bool
 
 	dir, env  string
 	host      *mockssh.Host
@@ -158,7 +161,11 @@ func startLive(t *testing.T, s *liveSession) *liveSession {
 			return
 		}
 		if takeFailure(&s.detailErrors) {
-			w.WriteHeader(http.StatusBadGateway)
+			w.WriteHeader(cmp.Or(s.detailStatus, http.StatusBadGateway))
+			return
+		}
+		if s.wrongID {
+			_, _ = io.WriteString(w, `{"instances":{"id":56,"label":"vastly-other","actual_status":"running"}}`)
 			return
 		}
 		if s.gone {
@@ -281,25 +288,79 @@ func TestLiveSessionEndsWithVerifiedCleanup(t *testing.T) {
 	}
 }
 
-func TestLiveSessionSurvivesOneFailedCheck(t *testing.T) {
+// The rental, its lease and its endpoint survive an outage shorter than the
+// grace period, including a full loss of the SSH connection.
+func TestLiveSessionRecoversFromOutage(t *testing.T) {
 	for name, fault := range map[string]func(*liveSession){
-		"heartbeat": func(s *liveSession) { s.beatErrors = 1 },
-		"provider":  func(s *liveSession) { s.detailErrors = 1 },
+		"heartbeat":  func(s *liveSession) { s.beatErrors = 4 },
+		"provider":   func(s *liveSession) { s.detailErrors = 4 },
+		"rate limit": func(s *liveSession) { s.detailStatus, s.detailErrors = http.StatusTooManyRequests, 4 },
+		"connection": func(s *liveSession) { s.host.Drop(); s.beatErrors = 2 },
+		"everything": func(s *liveSession) { s.host.Drop(); s.beatErrors, s.detailErrors = 2, 2 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := startLive(t, &liveSession{})
 			s.ready(t)
+			before, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
 			s.set(func() { fault(s) })
 			s.waitFor(t, "fault", func() bool { return s.beatErrors == 0 && s.detailErrors == 0 })
 			s.survives(t)
+			ep, err := CurrentEndpoint()
+			if err != nil || ep != before.endpoint() {
+				t.Fatalf("endpoint changed: %+v, %v", ep, err)
+			}
+			if err := WaitModelsOnceContext(t.Context(), ep.BaseURL, ep.APIKey, ep.Model); err != nil {
+				t.Fatalf("endpoint does not answer after recovery: %v", err)
+			}
+			if after, err := Load(); err != nil || after == nil || *after != *before {
+				t.Fatalf("lease changed: %+v, %v", after, err)
+			}
 			s.set(func() {
-				if s.deletes != 0 {
-					t.Error("one failed check deleted the rental")
+				if s.creates != 1 || s.deletes != 0 {
+					t.Errorf("creates=%d deletes=%d", s.creates, s.deletes)
 				}
 			})
 			close(s.interrupt)
 			if err := s.result(t); err == nil || s.deletes != 1 {
 				t.Fatalf("deletes=%d err=%v", s.deletes, err)
+			}
+		})
+	}
+}
+
+// An outage must not delay a stop request or hide a definitive reason to stop.
+func TestLiveSessionStopsAtOnceDuringOutage(t *testing.T) {
+	old := transientGrace
+	transientGrace = 2 * time.Minute
+	defer func() { transientGrace = old }()
+	for _, tc := range []struct {
+		name string
+		stop func(*testing.T, *liveSession)
+		want string
+	}{
+		{"interrupt", func(_ *testing.T, s *liveSession) { close(s.interrupt) }, "interrupted"},
+		{"down", func(t *testing.T, s *liveSession) {
+			other := *s.rt
+			if err := other.Down(false); err != nil {
+				t.Errorf("down: %v", err)
+			}
+		}, "interrupted"},
+		{"price", func(_ *testing.T, s *liveSession) { s.set(func() { s.rate = 0.9 }) }, "above-quote rate"},
+		{"identity", func(_ *testing.T, s *liveSession) { s.set(func() { s.wrongID = true }) }, "wrong instance"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startLive(t, &liveSession{})
+			s.ready(t)
+			s.set(func() { s.beatErrors = -1 })
+			s.waitFor(t, "outage", func() bool { return strings.Contains(s.out.String(), "keeping the lease") })
+			started := time.Now()
+			tc.stop(t, s)
+			err := s.result(t)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || s.deletes != 1 || time.Since(started) > 12*time.Second {
+				t.Fatalf("after %s: deletes=%d err=%v", time.Since(started), s.deletes, err)
 			}
 		})
 	}
