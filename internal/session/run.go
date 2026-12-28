@@ -526,12 +526,12 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 			fmt.Fprintf(rt.err(), "warning: could not save tool result: %v\n", err)
 		}
 	}
-	select {
-	case <-conn.tunnel.Done():
-		return errors.New("SSH tunnel lost before readiness")
-	default:
-	}
-	if _, err := rt.checkTerms(st); err != nil {
+	if err := rt.retry(ctx, func() error {
+		if _, err := rt.checkTerms(st); err != nil {
+			return err
+		}
+		return conn.beat(ctx)
+	}); err != nil {
 		return err
 	}
 	st.EnvPath = opt.EnvPath
@@ -547,11 +547,6 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 	st.Ready = true
 	if err := Save(st); err != nil {
 		return err
-	}
-	select {
-	case <-conn.tunnel.Done():
-		return errors.New("SSH tunnel lost while saving endpoint")
-	default:
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -774,6 +769,7 @@ func (rt *Runtime) waitRunning(ctx context.Context, st *State, stall *StallWatch
 				}
 				continue
 			}
+			failing.over()
 		} else {
 			failing.over()
 			if strings.EqualFold(inst.ActualStatus, "running") {

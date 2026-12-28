@@ -47,10 +47,16 @@ func (c *Client) redact(msg string) string {
 }
 
 func New(baseURL, apiKey string) *Client {
+	// HTTP/2 keeps reusing a dead connection after a timeout, for example after
+	// a network switch. HTTP/1.1 closes it, so the next request connects again.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		APIKey:  apiKey,
 		HTTPClient: &http.Client{
+			Transport:     transport,
 			Timeout:       45 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},

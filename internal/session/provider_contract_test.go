@@ -437,3 +437,31 @@ func TestUnresolvedRecoveryNeverRentsAgain(t *testing.T) {
 		})
 	}
 }
+
+// Valid empty replies between two failures end the first outage.
+func TestOutageEndsWhenVastAnswers(t *testing.T) {
+	old := transientGrace
+	transientGrace = time.Second
+	defer func() { transientGrace = old }()
+	polls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			return
+		}
+		switch polls++; polls {
+		case 1, 3:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 2:
+			_, _ = io.WriteString(w, vasttest.NoInstance)
+		default:
+			_, _ = io.WriteString(w, `{"instances":{"id":55,"label":"vastly-new","actual_status":"exited","dph_total":0.42}}`)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("VASTLY_CONFIG_DIR", t.TempDir())
+	rt := &Runtime{Vast: vast.New(srv.URL, "fixture-key"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+	_, err := rt.waitRunning(t.Context(), &State{InstanceID: 55, Label: "vastly-new", Quote: 0.42}, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "entered status exited") || polls != 4 {
+		t.Fatalf("polls=%d err=%v", polls, err)
+	}
+}

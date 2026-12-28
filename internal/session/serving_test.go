@@ -49,6 +49,8 @@ type liveSession struct {
 	noWatchdog               bool
 	watchdogDrops            int // checks that lose the connection
 	watchdogChecks           int
+	lateErrors               int // detail failures after the model answered a completion
+	answered                 bool
 	rate                     float64
 	detailErrors, beatErrors int // failures left, negative means permanent
 	beatHangs                bool
@@ -103,6 +105,7 @@ func startLive(t *testing.T, s *liveSession) *liveSession {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		s.set(func() { s.answered = true })
 		_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"pong"}}]}`)
 	}))
 	t.Cleanup(model.Close)
@@ -175,7 +178,7 @@ func startLive(t *testing.T, s *liveSession) *liveSession {
 			_, _ = io.WriteString(w, `{"success":true}`)
 			return
 		}
-		if takeFailure(&s.detailErrors) {
+		if takeFailure(&s.detailErrors) || (s.answered && takeFailure(&s.lateErrors)) {
 			w.WriteHeader(cmp.Or(s.detailStatus, http.StatusBadGateway))
 			return
 		}
@@ -402,6 +405,20 @@ func TestLiveSessionKeepsLeaseWhenDeletionFails(t *testing.T) {
 	}
 	if env, err := os.ReadFile(s.env); err != nil || string(env) != "KEEP=1\n" {
 		t.Fatalf("endpoint file %q, %v", env, err)
+	}
+}
+
+// The last check before readiness must not throw away a loaded rental.
+func TestLiveSessionSurvivesFailuresBeforeReady(t *testing.T) {
+	for name, status := range map[string]int{"unavailable": http.StatusBadGateway, "rate limit": http.StatusTooManyRequests} {
+		t.Run(name, func(t *testing.T) {
+			s := startLive(t, &liveSession{lateErrors: 2, detailStatus: status})
+			s.ready(t)
+			close(s.interrupt)
+			if err := s.result(t); err == nil || s.creates != 1 || s.deletes != 1 || s.lateErrors != 0 {
+				t.Fatalf("creates=%d deletes=%d late=%d err=%v", s.creates, s.deletes, s.lateErrors, err)
+			}
+		})
 	}
 }
 
