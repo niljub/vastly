@@ -207,7 +207,7 @@ func (rt *Runtime) Up(opt UpOptions) error {
 		return errors.New("expected a finite positive max price, valid replacement ID and positive timeout")
 	}
 	if opt.Timeout == 0 {
-		opt.Timeout = 30 * time.Minute
+		opt.Timeout = 45 * time.Minute
 	}
 	if opt.MaxRetries <= 0 {
 		opt.MaxRetries = 3

@@ -74,7 +74,8 @@ Check `./vastly ls` and confirm teardown in the Vast console if uncertain.
 `--max-price` defaults to **$1.20/hour** and must be finite and positive.
 Vastly requests a quote for the specified storage allocation. Review transfer,
 storage and other provider charges separately. The cap controls the hourly
-rental rate. It cannot limit total spend or prevent charges before an unexpected
+rental rate, not transfer charges, which some hosts bill per GB and which can
+exceed the rental itself. It cannot limit total spend or prevent charges before an unexpected
 rate is detected. Vastly checks the reported rate after creation and attempts
 cleanup if it is missing or exceeds the individual quote. Every 30 seconds,
 it refreshes the heartbeat and checks the running contract. If Vast or the
@@ -87,9 +88,9 @@ billing for actual charges.
 
 Interactive retries require confirmation. **`up --yes` authorizes the initial
 offer and retries up to the cap**. Up to three hosts may be tried. The default
-startup budget is `--timeout 30m` across attempts, including confirmation,
-with `--pull-stall 7m` and `--pull-timeout 12m`
-for image pulls. Cleanup has a separate time budget. A ready session keeps
+startup budget is `--timeout 45m` across attempts, including confirmation,
+with `--pull-stall 15m` and `--pull-timeout 25m`
+for image pulls. The vLLM image is about 11 GB, so starting it can take 25 minutes. Cleanup has a separate time budget. A ready session keeps
 running, and billing continues until the provider ends the rental.
 
 Readiness requires the expected model in authenticated `/v1/models` and a
