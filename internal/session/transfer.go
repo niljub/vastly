@@ -11,10 +11,13 @@ import (
 // modelTransfer estimates what the host charges to download the model files.
 // An offer without a usable bandwidth price is unknown, never free.
 func modelTransfer(o vast.Offer, modelBytes int64) string {
-	if o.InetDownCost == nil || *o.InetDownCost < 0 || math.IsNaN(*o.InetDownCost) || math.IsInf(*o.InetDownCost, 0) {
+	if o.InetDownCost == nil {
 		return "model download cost unknown"
 	}
-	rate := *o.InetDownCost
+	rate := float64(*o.InetDownCost)
+	if rate < 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return "model download cost unknown"
+	}
 	if modelBytes <= 0 {
 		return fmt.Sprintf("model download cost unknown at $%.3g/GB", rate)
 	}

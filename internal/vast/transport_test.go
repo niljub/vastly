@@ -18,7 +18,10 @@ import (
 // After a network switch the old connection stays open but nothing arrives.
 // Once a request on it has timed out, the next one must use a new connection.
 func TestDeadConnectionIsNotReused(t *testing.T) {
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 {
+			t.Errorf("request used %s", r.Proto)
+		}
 		_, _ = io.WriteString(w, vasttest.EmptyInventory)
 	}))
 	srv.EnableHTTP2 = true
@@ -70,7 +73,12 @@ func TestDeadConnectionIsNotReused(t *testing.T) {
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(srv.Certificate())
-	transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+	// Trust the test server, but keep every other TLS setting of the client.
+	// Replacing them would hide a protocol that the client wrongly offers.
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	}
+	transport.TLSClientConfig.RootCAs = roots
 	c.HTTPClient.Timeout = 500 * time.Millisecond
 	defer transport.CloseIdleConnections()
 

@@ -22,8 +22,10 @@ echo "== public install with an empty module cache"
 echo "== provenance of every asset"
 gh release download "$version" --repo "$repo" --dir "$scratch/assets"
 cd "$scratch/assets"
-[[ $(wc -l < checksums.txt) -eq 6 ]]
-for file in checksums.txt *.tar.gz *.zip; do
+# Six archives and their manifest, nothing else.
+files=(*)
+[[ ${#files[@]} -eq 7 && $(wc -l < checksums.txt) -eq 6 ]]
+for file in "${files[@]}"; do
   gh attestation verify "$file" --repo "$repo" \
     --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/$version"
 done

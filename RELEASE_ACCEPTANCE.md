@@ -8,7 +8,7 @@ Scope for 1.0: Vastly is a single-user CLI. The gate is no duplicate rental, no 
 
 **Must happen before 1.0 is published.** None is a known defect in the code.
 
-1. Supervised network switch during a live session on the release commit. The fix for a dead API connection is covered by TestDeadConnectionIsNotReused, but the two live tests only killed the SSH connection.
+1. Supervised network switch during a live session on the release commit, starting with a read-only `vastly ls`. No build that speaks HTTP/1.1 has contacted the real API yet. The fix for a dead API connection is covered by TestDeadConnectionIsNotReused, but the two live tests only killed the SSH connection.
 2. Review and merge #22, #21 and #1 in that order, so that the release commit is on `main`.
 3. A release candidate tag, checked with `.github/scripts/verify-release.sh`. The public install and the attestation step have never run.
 
@@ -21,6 +21,7 @@ Scope for 1.0: Vastly is a single-user CLI. The gate is no duplicate rental, no 
 - A record that `down` cannot clear needs the Vast console and `down --forget`. That includes a lost create reply whose label never appears, and a replaced API key.
 - Ctrl-C right after a create, before Vast lists the instance, can end cleanup early. Ctrl-C in the `up` terminal after `vastly down` was started can cut cleanup short. The record is kept in both cases, and another `vastly down` finishes the job.
 - Tool calling depends on the model. `up` reports `tools: unreliable` when automatic calls fail, as `qwen2.5-coder-7b` did live.
+- A connection loss during the first completion request, just before readiness, ends the startup and deletes the loaded rental.
 - One failed download measurement switches off slow-host detection for the rest of that startup, which the 45-minute limit still bounds.
 
 **Not observed live**

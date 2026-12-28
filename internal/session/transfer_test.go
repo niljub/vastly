@@ -17,10 +17,10 @@ import (
 
 func TestModelTransferEstimate(t *testing.T) {
 	const qwen7B = 15_231_271_864 // the shards of the shipped vLLM model
-	rate := func(v float64) *float64 { return &v }
+	rate := func(v vast.Rate) *vast.Rate { return &v }
 	for _, tc := range []struct {
 		name  string
-		rate  *float64
+		rate  *vast.Rate
 		bytes int64
 		want  string
 	}{
@@ -30,7 +30,7 @@ func TestModelTransferEstimate(t *testing.T) {
 		{"below a cent", rate(0.0001), qwen7B, "model download <$0.01 at $0.0001/GB"},
 		{"no price", nil, qwen7B, "model download cost unknown"},
 		{"negative price", rate(-1), qwen7B, "model download cost unknown"},
-		{"invalid price", rate(math.NaN()), qwen7B, "model download cost unknown"},
+		{"invalid price", rate(vast.Rate(math.NaN())), qwen7B, "model download cost unknown"},
 		{"no size", rate(0.039), 0, "model download cost unknown at $0.039/GB"},
 	} {
 		if got := modelTransfer(vast.Offer{InetDownCost: tc.rate}, tc.bytes); got != tc.want {
@@ -50,6 +50,9 @@ func TestTransferCostIsShownBeforeRenting(t *testing.T) {
 		{"far above the hourly rate", `"inet_down_cost":9,`, "model download ~$137.08 at $9/GB"},
 		{"missing", "", "model download cost unknown"},
 		{"null", `"inet_down_cost":null,`, "model download cost unknown"},
+		{"text", `"inet_down_cost":"0.039",`, "model download cost unknown"},
+		{"object", `"inet_down_cost":{},`, "model download cost unknown"},
+		{"overflow", `"inet_down_cost":1e999,`, "model download cost unknown"},
 		{"free", `"inet_down_cost":0,`, "model download ~$0.00 at $0/GB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -91,7 +94,7 @@ func TestTransferCostIsShownBeforeRenting(t *testing.T) {
 }
 
 func TestTransferCostDoesNotChangeTheChoice(t *testing.T) {
-	expensive := 9.0
+	expensive := vast.Rate(9)
 	cheap := p0Offer(7, 0.20)
 	other := p0Offer(9, 0.60)
 	plain := vast.SummarizePrices([]vast.Offer{cheap, other}, 15e9)

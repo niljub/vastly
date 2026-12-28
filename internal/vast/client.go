@@ -50,6 +50,7 @@ func New(baseURL, apiKey string) *Client {
 	// HTTP/2 keeps reusing a dead connection after a timeout, for example after
 	// a network switch. HTTP/1.1 closes it, so the next request connects again.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = nil // the clone would still offer HTTP/2 to the server
 	transport.Protocols = new(http.Protocols)
 	transport.Protocols.SetHTTP1(true)
 	return &Client{
@@ -82,12 +83,25 @@ type Offer struct {
 	Verification string  `json:"verification"`
 	InetDown     float64 `json:"inet_down"`
 
-	InetDownCost *float64 `json:"inet_down_cost"` // $/GB set by the host, nil if not reported
+	InetDownCost *Rate `json:"inet_down_cost"` // $/GB set by the host, nil if not reported
 
 	MachineID   int64 `json:"machine_id"`
 	HostID      int64 `json:"host_id"`
 	HostingType int   `json:"hosting_type"`
 	Datacenter  bool  `json:"datacenter"`
+}
+
+// Rate is a price that is only displayed. A malformed one becomes NaN, so that
+// it reads as unknown without failing the whole search.
+type Rate float64
+
+func (r *Rate) UnmarshalJSON(b []byte) error {
+	var v float64
+	if json.Unmarshal(b, &v) != nil {
+		v = math.NaN()
+	}
+	*r = Rate(v)
+	return nil
 }
 
 func (o Offer) IsDatacenter() bool {
