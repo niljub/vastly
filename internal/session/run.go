@@ -161,15 +161,17 @@ func PrintPrice(w io.Writer, m catalog.Model, est vram.Estimate, pr vast.PriceRa
 		return
 	}
 	fmt.Fprintf(w, "offers:    %d\n", pr.Count)
-	fmt.Fprintf(w, "cheapest:  $%g/hr  ready ~%s%s\n", pr.Cheapest, vast.FormatETA(pr.CheapestETA), dcMark(pr.CheapestOffer))
-	fmt.Fprintf(w, "typical:   $%g/hr  ready ~%s%s\n", pr.Typical, vast.FormatETA(pr.TypicalETA), dcMark(pr.TypicalOffer))
-	fmt.Fprintf(w, "fastest:   $%g/hr  ready ~%s%s\n", pr.Fastest, vast.FormatETA(pr.FastestETA), dcMark(pr.FastestOffer))
+	size := catalog.DownloadBytes(m)
+	fmt.Fprintf(w, "cheapest:  $%g/hr  %s  ready ~%s%s\n", pr.Cheapest, modelTransfer(pr.CheapestOffer, size), vast.FormatETA(pr.CheapestETA), dcMark(pr.CheapestOffer))
+	fmt.Fprintf(w, "typical:   $%g/hr  %s  ready ~%s%s\n", pr.Typical, modelTransfer(pr.TypicalOffer, size), vast.FormatETA(pr.TypicalETA), dcMark(pr.TypicalOffer))
+	fmt.Fprintf(w, "fastest:   $%g/hr  %s  ready ~%s%s\n", pr.Fastest, modelTransfer(pr.FastestOffer, size), vast.FormatETA(pr.FastestETA), dcMark(pr.FastestOffer))
 	if pr.ETALow > 0 && pr.ETAHigh > pr.ETALow {
 		fmt.Fprintf(w, "ready eta: %s-%s (conservative, host-specific)\n", vast.FormatETA(pr.ETALow), vast.FormatETA(pr.ETAHigh))
 	}
 	if pr.ChosenOffer.ID != 0 {
-		fmt.Fprintf(w, "chosen:    offer %d  $%g/hr%s\n", pr.ChosenOffer.ID, pr.ChosenOffer.DPHTotal, dcMark(pr.ChosenOffer))
+		fmt.Fprintf(w, "chosen:    offer %d  $%g/hr  %s%s\n", pr.ChosenOffer.ID, pr.ChosenOffer.DPHTotal, modelTransfer(pr.ChosenOffer, size), dcMark(pr.ChosenOffer))
 	}
+	printTransferNote(w)
 }
 
 func dcMark(o vast.Offer) string {
@@ -368,7 +370,7 @@ func (rt *Runtime) upOnce(ctx context.Context, opt UpOptions, lease *activeLease
 	if offer.ID <= 0 || !validRate(offer.DPHTotal) || offer.DPHTotal > opt.MaxPrice {
 		return errors.New("missing or invalid offer quote")
 	}
-	fmt.Fprintf(rt.out(), "offer %d: %dx %s, %d GB disk, quoted $%g/hr%s (transfer may be billed separately)\n", offer.ID, offer.NumGPUs, offer.GPUName, f.DiskGB, offer.DPHTotal, dcMark(offer))
+	fmt.Fprintf(rt.out(), "offer %d: %dx %s, %d GB disk, quoted $%g/hr%s\n  plus transfer, not limited by --max-price: %s, runtime image unknown\n", offer.ID, offer.NumGPUs, offer.GPUName, f.DiskGB, offer.DPHTotal, dcMark(offer), modelTransfer(offer, catalog.DownloadBytes(m)))
 	if deadline, ok := ctx.Deadline(); ok && pr.ETAHigh > time.Until(deadline) {
 		fmt.Fprintln(rt.err(), "warning: estimated startup may exceed the remaining timeout; startup can incur charges")
 	}

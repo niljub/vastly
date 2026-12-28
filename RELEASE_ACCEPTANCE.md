@@ -1,8 +1,49 @@
 # Release acceptance for PRs #21 and #22
 
-Baseline `6edee070527dc88783f6aaafc4da10f453c73207`. Release blocked. A checked item names tests or CI jobs that cover every clause on synthetic fixtures. It is not evidence of real provider or GPU behavior. Run all package tests under the race detector and exercise the packaged CLI after each lifecycle change. Preserve create counts, delete targets, surviving provider rows and journal contents in fixture assertions.
+A checked item names tests or CI jobs that cover every clause on synthetic fixtures. What was seen on real rentals is listed under Live evidence. Baseline for the findings: `6edee070527dc88783f6aaafc4da10f453c73207`.
 
 Scope for 1.0: Vastly is a single-user CLI. The gate is no duplicate rental, no lost lease record and no signal to an unrelated process. Rarer recovery cases stop with an explanation and leave the decision to the user.
+
+## Status
+
+**Must happen before 1.0 is published.** None is a known defect in the code.
+
+1. Supervised network switch during a live session on the release commit. The fix for a dead API connection is covered by TestDeadConnectionIsNotReused, but the two live tests only killed the SSH connection.
+2. Review and merge #22, #21 and #1 in that order, so that the release commit is on `main`.
+3. A release candidate tag, checked with `.github/scripts/verify-release.sh`. The public install and the attestation step have never run.
+
+**Accepted limitations of 1.0**
+
+- The hourly cap does not limit transfer, storage or total spend. Transfer estimates cover the model files only.
+- Without `VASTLY_SSH_HOST_FINGERPRINT`, any SSH host key is accepted. Vast supplies no fingerprint that we know of.
+- If a create reply is lost and the computer also fails before the container watchdog starts, a GPU can keep running. Check `vastly ls` and the Vast console after a crash.
+- The inventory check and the create are not atomic across machines or configuration directories. A managed instance started elsewhere on the account blocks `up`.
+- A record that `down` cannot clear needs the Vast console and `down --forget`. That includes a lost create reply whose label never appears, and a replaced API key.
+- Ctrl-C right after a create, before Vast lists the instance, can end cleanup early. Ctrl-C in the `up` terminal after `vastly down` was started can cut cleanup short. The record is kept in both cases, and another `vastly down` finishes the job.
+- Tool calling depends on the model. `up` reports `tools: unreliable` when automatic calls fail, as `qwen2.5-coder-7b` did live.
+- One failed download measurement switches off slow-host detection for the rest of that startup, which the 45-minute limit still bounds.
+
+**Not observed live**
+
+- `qwen2.5-coder-32b`, `qwen4-35b-abliterated`, an inventory with several pages, a shutdown triggered by the watchdog, the watchdog's own API key, and any rental from Windows or macOS.
+
+**Deferred until after 1.0**
+
+- Stopped-first provisioning. Ranking or capping by transfer cost.
+- GGUF repositories that hold the same quant as one file and in parts. Vast's search returns at most 64 offers, so a high cap can hide cheaper ones. An empty `endpoint.env` stays after `down`.
+- The open test and polish items below, under #6, #7, #9, #13, #17 and #19. The one known defect among them is in #17: a machine and a host with the same number share a cached download speed, which can skew an estimate or skip an offer.
+
+## Live evidence
+
+| Test | Commit | Result |
+|---|---|---|
+| [llama.cpp, a 7B GGUF model](https://github.com/niljub/vastly/pull/22#issuecomment-8149162910) | `2123fa8` | Passed: ready in 6 minutes, inference, watchdog and heartbeat, refused second `up`, two SSH reconnects, verified teardown. $0.03 |
+| [vLLM, `qwen2.5-coder-7b`](https://github.com/niljub/vastly/pull/22#issuecomment-8156877698) | `57b5c75` | Stopped at the 7-minute pull limit, cleaned up, retry declined |
+| [vLLM, `qwen2.5-coder-7b`](https://github.com/niljub/vastly/pull/22#issuecomment-8158846302) | `57b5c75` | Passed: ready in 24 minutes with longer limits, inference, SSH reconnect, verified teardown. $0.56, of which $0.52 was download |
+
+Changes after `57b5c75` have run only on fixtures: the longer default limits, HTTP/1.1 for the Vast API, retries just before readiness, and the transfer estimate.
+
+**Pull limits.** The vLLM image has 10.9 GB in 32 layers. The status text appears to change only per layer, so a large layer can look idle while it downloads or unpacks. At the minimum accepted 200 Mb/s the download alone takes more than 7 minutes. The defaults are 15 minutes without a new status, 25 minutes per pull and 45 minutes for the whole startup. A stuck host is still given up and deleted, but after a full 25-minute attempt the overall limit may be too short for a second vLLM host. `--timeout` raises it.
 
 A pending create permits no replacement. A known ID and the unique lease label must agree before deletion. Only authoritative teardown clears recovery state. Explicit null provisioning status must stay distinct from an omitted or malformed field. Pin runtime image identities and test the launch payload.
 
@@ -37,7 +78,7 @@ Status — fixed on tested paths.
 
 ## [#4](https://github.com/niljub/vastly/issues/4) P0: Block replacement rentals while create or cleanup is unresolved
 
-Status — partial.
+Status — fixed on tested paths.
 
 - [x] Treat missing/ambiguous create ID as potentially active, reconcile uniquely labeled provider inventory and persist recovery record.
   Evidence: TestCreateWithoutIDDoesNotRentReplacement; CLI cases conflict-200, conflict-409 and accepted-409.
@@ -57,7 +98,7 @@ Status — fixed on tested paths.
 - [x] Bind consent to offer, requested allocation and rate; explicit fallback budget or renewed consent required for higher price.
   Evidence: TestFallbackConsentAndPriceCap.
 - [x] Reconcile actual rate immediately, verify removal if outside consent; distinguish quote, actual rate and separately billed transfer/storage.
-  Evidence: TestStartupRejectsUnapprovedRateOrIdentity, TestStatusReportsActualAndOriginalQuote.
+  Evidence: TestStartupRejectsUnapprovedRateOrIdentity, TestStatusReportsActualAndOriginalQuote, TestTransferCostIsShownBeforeRenting.
 - [x] Tests cover fallback, cap=0, cap exceeded, quote/actual discrepancy, decline and rate limits.
   Evidence: TestFallbackConsentAndPriceCap, TestInvalidRentalInputsStopBeforeRequests, TestStartupRejectsUnapprovedRateOrIdentity, TestCreate429DoesNotRetry.
 
@@ -85,7 +126,7 @@ Status — partial.
 - [x] Reject unknown, incompatible, overflow or insufficient fits with reason; neither small-GPU regression reaches consent.
   Evidence: TestValidateFitRejectsUnknownAndOverflow, TestOfferBelowExactVRAMBoundaryIsRejected, TestMixedWeightsRejectEightGiBAndHonorBoundary.
 - [ ] Test shipped model/backend combinations, missing config, utilization headroom, multiple GPUs and sparse provider rows.
-  Open: launch scripts for shipped models are tested. No shipped model has been loaded by its pinned image.
+  Open: launch scripts for shipped models are tested, and `qwen2.5-coder-7b` was loaded live by its pinned vLLM image. The other two shipped models were not.
 
 ## [#8](https://github.com/niljub/vastly/issues/8) P1: Resolve complete model shards and gated access before a paid rental
 
@@ -164,11 +205,11 @@ Status — partial.
 Status — fixed on tested paths.
 
 - [x] Explicit lease state and heartbeat contract per supported mode; bound retry, verify cleanup, persist unresolved records and surface warnings.
-  Evidence: TestLiveSessionSurvivesOneFailedCheck and TestLiveSessionEndsWithVerifiedCleanup run the serving loop with a shortened interval. TestLiveSessionKeepsLeaseWhenDeletionFails.
+  Evidence: TestLiveSessionRecoversFromOutage and TestLiveSessionEndsWithVerifiedCleanup run the serving loop with a shortened interval. TestLiveSessionKeepsLeaseWhenDeletionFails.
 - [x] Monitor tunnel loss, missed heartbeat and startup/crash recovery without assuming the remote watchdog always runs.
   Evidence: the tunnel lost, heartbeat keeps failing, heartbeat hangs and instance vanished cases of TestLiveSessionEndsWithVerifiedCleanup. CLI case ready-crash.
 - [x] Fake-clock tests for expired and healthy leases, failed callback, interrupted startup, unavailable watchdog and reattachment/restart; do not perform live rental tests without separate authorization.
-  Evidence: TestWatchdogLease covers healthy, expired, failed callback and unavailable watchdog. Only 200 with `"instances": null` confirms a deletion. Authentication failures, any 404 and malformed replies are retried once a minute for an hour. Not observed on a real container. TestWatchdogCheck, TestLiveSessionRequiresWatchdog and TestLiveSessionRepeatsWatchdogCheckAfterOutage: no ready endpoint without a running watchdog. TestInterruptDuringDelayedCreateCleansLabel, TestRestartReconcilesRecordedRental.
+  Evidence: TestWatchdogLease covers healthy, expired, failed callback and unavailable watchdog. Only 200 with `"instances": null` confirms a deletion. Authentication failures, any 404 and malformed replies are retried once a minute for an hour. The process and heartbeat were seen running in both live tests, a shutdown was not. TestWatchdogCheck, TestLiveSessionRequiresWatchdog and TestLiveSessionRepeatsWatchdogCheckAfterOutage: no ready endpoint without a running watchdog. TestInterruptDuringDelayedCreateCleansLabel, TestRestartReconcilesRecordedRental.
 
 ## [#15](https://github.com/niljub/vastly/issues/15) P1: Upgrade supported Go and dependencies; gate release on vulnerability checks
 
@@ -186,13 +227,13 @@ Status — fixed on tested paths.
 Status — partial.
 
 - [ ] Review/merge a verified implementation before tagging; fresh install and binary report exact version.
-  Open: needs a merged commit and a public tag. The isolated install in check-packages.sh passes.
+  Open: needs a merged commit and a public tag. The isolated install in check-packages.sh passes, and verify-release.sh checks the public one.
 - [ ] Include applicable third-party license/runtime notices; produce provenance and authenticated checksums.
-  Open: notices are packaged. The attestation step has never run.
+  Open: notices are packaged. The attestation step has never run. A release candidate tag exercises it, and verify-release.sh checks the result.
 - [x] Pin release tools/actions/runtime images/artifact revisions; normalize build paths with trimpath and archive metadata; compare artifacts from two clean paths.
   Evidence: actions, GoReleaser, govulncheck, model revisions and runtime images are pinned. check-packages.sh compares two builds, and check-images.sh verifies the image digests.
 - [ ] Require CI, vulnerability review, user-facing installation and all P0/P1 acceptance gates. Verify native Windows/macOS lifecycle or explicitly limit supported release targets; exercise upgrade/config recovery and rollback.
-  Open: depends on every other gate. Upgrade and rollback have not been rehearsed.
+  Open: depends on every other gate. Rollback was rehearsed once against a mock provider: a build of #21 read a record written in the current format, refused to rent and recovered it with `down`. There is no earlier public release.
 
 ## [#17](https://github.com/niljub/vastly/issues/17) P2: Tighten catalog alias identity, host-ranking estimates and command performance
 
@@ -235,9 +276,9 @@ Status — fixed on tested paths.
 
 ## Final gates
 
-- [ ] Complete CLI replay and full race, vet, lint and build suite on final head. CI runs all of these per commit. The replay stops before a session becomes ready, see #2 and #14.
-- [ ] Green CI including native Windows and macOS and archive reproducibility under different permissions. Read this from the checks on the head commit.
-- [ ] Independent review after automated gates pass. Public tagged install, actual GPU behavior and provider billing remain separately unverified.
+- [ ] Green CI on the release commit: race, vet, lint, six builds, packaged CLI replay, native Windows and macOS, archive reproducibility. Read this from the checks on that commit.
+- [ ] Independent review of the release commit.
+- [ ] The three steps under Status.
 
 ## First recovery batch
 
@@ -249,7 +290,6 @@ TestRecoveryContract in internal/vast/recovery_contract_test.go failed on the ba
 - Passed through compiled CLI: conflict-200 and conflict-409 in cmd/vastly/lifecycle_test.go retain the returned ID across down and a second up. Assert zero DELETEs, one create, nonzero exit and retained recovery after restart.
 - Passed for previously ready contracts in TestRecoveryAfterOwnerExit. #22 extends this to any contract Vast has shown once (TestDownAllRecoversVanishedLease, TestFirstSightingIsPersisted). Require complete inventory and authoritative detail absence.
 - Passed: initial inventory 502 followed by success, and SIGHUP during a silent SSH handshake. #22 replaces the PID and start-tick checks with the OS lock on every platform.
-- Implemented: one bounded retry for a failed heartbeat on a live tunnel or a transient API check. TestRunningLeaseTransientChecks verifies provider retry and immediate refusal on identity and price errors.
 - Passed: TestReasoningWarmupNeedsFinalAnswer validates the larger retry budget and final text requirement.
 
 ## Recovery and interruption checkpoint
@@ -264,14 +304,14 @@ At the recovery checkpoint all six lifecycle cases passed against the Linux amd6
 
 ## Distribution evidence
 
-The two-build comparison failed under umasks 022 and 077 before archive modes were normalized. All six archive pairs matched afterward. The isolated tagged-module install and version comparison also passed. Public tagged installation remains open.
+The two-build comparison failed under umasks 022 and 077 before archive modes were normalized. All six archive pairs matched afterward. The isolated tagged-module install and version comparison also passed. 
 
 ## Provider contract and runtime images
 
 - TestDocumentedCreateReplies failed before the fix on the documented 404, whose code is invalid_args and which names no_such_ask only in its message, and on the documented 400, which left a lease that blocked both up and down. Paged and short inventories were accepted. TestDownAllRecoversVanishedLease failed for ready leases and pending deletions. Leases that Vast never listed still stay unresolved.
 - Both images are pinned to index digests. The runtime-images CI job fetches each manifest by digest, hashes it, requires a linux/amd64 image and compares the tag. The llama.cpp build is b13709. An older build, b9603, lacks qwen4exp and could not have loaded the shipped GGUF model.
 - The images declare CUDA 12.9 (vLLM) and 12.8 (llama.cpp) in NVIDIA_REQUIRE_CUDA. The host filter accepted 12.0. TestDefaultFilterMeetsImageCUDA and TestMinCUDADefaultsToImageRequirement failed before the default was raised. An explicit --min-cuda still overrides it.
-- Not verified: whether Vast accepts an image reference with both tag and digest, and whether either image serves its models on a real GPU.
+- Vast accepted both image references, with tag and digest, and each image served a model in the live tests.
 
 ## Simplified recovery scope (#22)
 
@@ -283,10 +323,6 @@ The two-build comparison failed under umasks 022 and 077 before archive modes we
 - A vanished lease is cleared only if Vast had shown it to the same account, the detail call returns 200 with `"instances": null`, and two complete inventories contain neither its ID nor its label. A listed row with status `destroyed` still counts as present. 401, 403, 404 (including the `auth_error` Vast sends for an invalid key), 429, 5xx and malformed replies are unknown.
 - internal/vasttest holds the exact replies observed read-only on 2026-12-27 for destroyed contracts, an empty account, an invalid key and a missing key. TestUnresolvedRecoveryNeverRentsAgain, TestDownAllRecoversVanishedLease, TestAuthFailuresAreNeverAbsence and the CLI cases vanished and invalid-key use them.
 - Not verified against the real API: a v1 inventory with more than one page, and the DELETE reply for a contract that is already gone. Both follow the documentation or stay conservative.
-- Supervised live test passed on `2123fa8` ([results](https://github.com/niljub/vastly/pull/22#issuecomment-8149162910)): one llama.cpp rental, a running watchdog and heartbeat, inference, a refused second `up`, two SSH reconnects on the same port, and a verified teardown. A v1 inventory with one instance was observed. It also showed that both shipped vLLM models failed preflight, because Hugging Face's `totalFileSize` slightly exceeds the shards. TestPreparePublicPinnedSafetensors now uses that difference. No multi-page inventory or watchdog-triggered shutdown has been observed live.
-- Supervised vLLM test passed on `57b5c75` ([results](https://github.com/niljub/vastly/pull/22#issuecomment-8158846302)) with `qwen2.5-coder-7b`: ready after 24 minutes, inference, SSH reconnect and verified teardown. An [earlier attempt](https://github.com/niljub/vastly/pull/22#issuecomment-8156877698) ended at the 7-minute stall limit while pulling the 10.9 GB image. The defaults are now 15 minutes without progress, 25 minutes per pull and 45 minutes for startup. Download charges were $0.52 against $0.03 for GPU and disk.
-- Stopped-first provisioning is deferred until after 1.0, by the release owner's decision. Remaining risk: if a create reply is lost and the computer also crashes or stays offline before the container watchdog starts, a GPU can keep running and billing. The saved label lets a later `vastly down` find it. Check `vastly ls` and the Vast console after a crash.
-- Accepted limits for 1.0: the inventory check and create are not atomic across machines or configuration directories. A managed instance started elsewhere on the account also blocks `up`. A lease whose create reply was lost and whose label never appears can only be discarded by hand with `down --forget`.
 - The serving phase runs against internal/mockssh, a loopback SSH host that forwards to a fake model server. Only the 30-second interval is shortened in tests. It exposed one defect, now fixed: stopping during a check reported a heartbeat failure instead of an interruption. Cleanup was correct in both cases.
 - Transient failures (429, 5xx, network and SSH errors) get 120 seconds during startup, serving and cleanup, with delays from 1 to 15 seconds and `Retry-After` honored. A malformed reply gets three retries. The tunnel reconnects on the same local port, and a dead API connection is replaced after a network switch (TestDeadConnectionIsNotReused). A wrong instance, a rate above the quote, a rejected key, `down` and an interrupt stop at once. TestLiveSessionRecoversFromOutage, TestLiveSessionStopsAtOnceDuringOutage, TestCleanupSurvivesTransientFailures, TestRetryHonorsRetryAfterAndGrace, TestDownDuringReplacementStopsUp.
 - `down --forget` drops the lease record only after a complete inventory and the detail call show no such instance and the user types the label. It never sends a write and nothing calls it automatically. TestForgetNeedsAbsenceAndTypedConfirmation.

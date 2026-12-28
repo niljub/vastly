@@ -72,8 +72,12 @@ Check `./vastly ls` and confirm teardown in the Vast console if uncertain.
 ## Costs and startup
 
 `--max-price` defaults to **$1.20/hour** and must be finite and positive.
-Vastly requests a quote for the specified storage allocation. Review transfer,
-storage and other provider charges separately. The cap controls the hourly
+Vastly requests a quote for the specified storage allocation. `price` and the
+`up` confirmation also show the host's download price per GB and the estimated
+cost of downloading the model files, or `unknown` if the host reports no price.
+The runtime image (about 11 GB for vLLM), uploads and repeated downloads are not
+in that estimate. Vast may bill more or less. In one live test the estimate would
+have been $0.59 and Vast billed $0.52 for downloads. The cap controls the hourly
 rental rate, not transfer charges, which some hosts bill per GB and which can
 exceed the rental itself. It cannot limit total spend or prevent charges before an unexpected
 rate is detected. Vastly checks the reported rate after creation and attempts

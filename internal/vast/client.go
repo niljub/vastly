@@ -81,10 +81,13 @@ type Offer struct {
 	CPUArch      string  `json:"cpu_arch"`
 	Verification string  `json:"verification"`
 	InetDown     float64 `json:"inet_down"`
-	MachineID    int64   `json:"machine_id"`
-	HostID       int64   `json:"host_id"`
-	HostingType  int     `json:"hosting_type"`
-	Datacenter   bool    `json:"datacenter"`
+
+	InetDownCost *float64 `json:"inet_down_cost"` // $/GB set by the host, nil if not reported
+
+	MachineID   int64 `json:"machine_id"`
+	HostID      int64 `json:"host_id"`
+	HostingType int   `json:"hosting_type"`
+	Datacenter  bool  `json:"datacenter"`
 }
 
 func (o Offer) IsDatacenter() bool {
