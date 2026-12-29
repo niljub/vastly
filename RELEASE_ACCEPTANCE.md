@@ -8,7 +8,7 @@ Scope for 1.0: Vastly is a single-user CLI. The gate is no duplicate rental, no 
 
 **Must happen before 1.0 is published.** None is a known defect in the code.
 
-1. Supervised network switch during a live session on the release commit, starting with a read-only `vastly ls`. No build that speaks HTTP/1.1 has contacted the real API yet. The fix for a dead API connection is covered by TestDeadConnectionIsNotReused, but the two live tests only killed the SSH connection.
+1. **Unverified:** supervised network switch during a live session on the release commit, and `vastly down` while it reconnects. The test on `1482052` had no second network and never got a ready session. The fix for a dead API connection is covered by TestDeadConnectionIsNotReused, but the two sessions that became ready live only lost the SSH connection. The same session would also be the first one to become ready over HTTP/1.1.
 2. Review and merge #22, #21 and #1 in that order, so that the release commit is on `main`.
 3. A release candidate tag, checked with `.github/scripts/verify-release.sh`. The public install and the attestation step have never run.
 
@@ -21,6 +21,7 @@ Scope for 1.0: Vastly is a single-user CLI. The gate is no duplicate rental, no 
 - A record that `down` cannot clear needs the Vast console and `down --forget`. That includes a lost create reply whose label never appears, and a replaced API key.
 - Ctrl-C right after a create, before Vast lists the instance, can end cleanup early. Ctrl-C in the `up` terminal after `vastly down` was started can cut cleanup short. The record is kept in both cases, and another `vastly down` finishes the job.
 - Tool calling depends on the model. `up` reports `tools: unreliable` when automatic calls fail, as `qwen2.5-coder-7b` did live.
+- A host that keeps rejecting the SSH key is held for the full three-minute SSH limit, because Vast can install the key a few seconds after SSH starts. It is then deleted, and no other host is tried.
 - A connection loss during the first completion request, just before readiness, ends the startup and deletes the loaded rental.
 - One failed download measurement switches off slow-host detection for the rest of that startup, which the 45-minute limit still bounds.
 
@@ -41,8 +42,13 @@ Scope for 1.0: Vastly is a single-user CLI. The gate is no duplicate rental, no 
 | [llama.cpp, a 7B GGUF model](https://github.com/niljub/vastly/pull/22#issuecomment-8149162910) | `2123fa8` | Passed: ready in 6 minutes, inference, watchdog and heartbeat, refused second `up`, two SSH reconnects, verified teardown. $0.03 |
 | [vLLM, `qwen2.5-coder-7b`](https://github.com/niljub/vastly/pull/22#issuecomment-8156877698) | `57b5c75` | Stopped at the 7-minute pull limit, cleaned up, retry declined |
 | [vLLM, `qwen2.5-coder-7b`](https://github.com/niljub/vastly/pull/22#issuecomment-8158846302) | `57b5c75` | Passed: ready in 24 minutes with longer limits, inference, SSH reconnect, verified teardown. $0.56, of which $0.52 was download |
+| [llama.cpp, a 7B GGUF model](https://github.com/niljub/vastly/pull/22#issuecomment-8186761088) | `1482052` | Failed: Vast reported the host running, but its SSH installation was broken (`ssh: command not found`). `up` waited silently for 13 minutes until `down` was run. Cleanup took 4 seconds and was verified: null detail, two empty inventories, no lease record, settled billing. $0.031. Readiness, inference and the network switch were not reached |
 
-Changes after `57b5c75` have run only on fixtures: the longer default limits, HTTP/1.1 for the Vast API, retries just before readiness, and the transfer estimate.
+The test on `1482052` also confirmed HTTP/1.1 against the real API for `ls`, `price`, the rental and its deletion. The displayed download prices matched Vast's `inet_down_cost` on all five offers checked.
+
+Still run only on fixtures: a session that becomes ready over HTTP/1.1, retries just before readiness, and the SSH limit below, which was added after that test.
+
+**SSH limit.** After Vast reports a host running, it has three minutes to accept SSH, within the overall startup limit. `up` shows the wait and the last error. When the limit passes, it prints the last container log line, deletes the rental, verifies the deletion and only then offers the next host. Interactive use asks again, and `--yes` covers retries up to the price cap as before. A rejected SSH key, a wrong host key, an incompatible SSH version and the overall limit never lead to another rental. No download speed is recorded. Image and model download limits are unchanged. TestLiveSessionOffersNextHostWithoutSSH, TestLiveSessionConnectsAfterSlowSSHStart, TestLiveSessionStopsAtOnceWhileWaitingForSSH, TestLiveSessionKeepsLeaseWhenHostWithoutSSHCannotBeDeleted, TestLiveSessionNeverReplacesHostForOtherSSHErrors. They also run in the native macOS and Windows jobs.
 
 **Pull limits.** The vLLM image has 10.9 GB in 32 layers. The status text appears to change only per layer, so a large layer can look idle while it downloads or unpacks. At the minimum accepted 200 Mb/s the download alone takes more than 7 minutes. The defaults are 15 minutes without a new status, 25 minutes per pull and 45 minutes for the whole startup. A stuck host is still given up and deleted, but after a full 25-minute attempt the overall limit may be too short for a second vLLM host. `--timeout` raises it.
 

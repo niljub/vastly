@@ -94,7 +94,10 @@ Interactive retries require confirmation. **`up --yes` authorizes the initial
 offer and retries up to the cap**. Up to three hosts may be tried. The default
 startup budget is `--timeout 45m` across attempts, including confirmation,
 with `--pull-stall 15m` and `--pull-timeout 25m`
-for image pulls. The vLLM image is about 11 GB, so starting it can take 25 minutes. Cleanup has a separate time budget. A ready session keeps
+for image pulls. Once Vast reports a host running, it has three minutes to accept
+SSH. After that Vastly deletes the rental, confirms the deletion and offers the
+next host. It does not try another host if the SSH key is rejected or the host
+key does not match. The vLLM image is about 11 GB, so starting it can take 25 minutes. Cleanup has a separate time budget. A ready session keeps
 running, and billing continues until the provider ends the rental.
 
 Readiness requires the expected model in authenticated `/v1/models` and a

@@ -144,7 +144,7 @@ func sshPeer(t *testing.T, pin string) (*ssh.Client, <-chan ssh.NewChannel, func
 			}
 		}
 	}()
-	client, err := WaitSSHContext(context.Background(), "127.0.0.1", ln.Addr().(*net.TCPAddr).Port, "test", nil, time.Now().Add(2*time.Second))
+	client, err := WaitSSHContext(context.Background(), "127.0.0.1", ln.Addr().(*net.TCPAddr).Port, "test", nil, time.Now().Add(2*time.Second), nil)
 	if client != nil {
 		t.Cleanup(func() { _ = client.Close() })
 	}

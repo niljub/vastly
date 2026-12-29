@@ -57,6 +57,15 @@ type liveSession struct {
 	hung                     int
 	detailStatus             int
 	wrongID                  bool
+	fault                    mockssh.Fault // before SSH is ready on the first host
+	faults                   int
+	replacement              bool          // offer 9 is a second, working host
+	contract                 int           // 55, or 56 for the replacement
+	pin                      string        // expected fingerprint, if not the real one
+	logs                     string        // container logs
+	timeout                  time.Duration // whole startup
+	stdin                    io.Reader     // answers prompts instead of --yes
+	inventories              int           // complete lists since the last delete
 
 	dir, env  string
 	host      *mockssh.Host
@@ -84,7 +93,7 @@ func startLive(t *testing.T, s *liveSession) *liveSession {
 	t.Helper()
 	s.dir = t.TempDir()
 	t.Setenv("VASTLY_CONFIG_DIR", s.dir)
-	s.env, s.rate = filepath.Join(s.dir, ".env"), 0.42
+	s.env, s.rate, s.contract = filepath.Join(s.dir, ".env"), 0.42, 55
 	if err := os.WriteFile(s.env, []byte("KEEP=1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -141,12 +150,34 @@ func startLive(t *testing.T, s *liveSession) *liveSession {
 	}
 	t.Cleanup(host.Close)
 	s.host = host
-	t.Setenv("VASTLY_SSH_HOST_FINGERPRINT", host.Fingerprint)
+	host.Fail(s.fault, s.faults)
+	t.Setenv("VASTLY_SSH_HOST_FINGERPRINT", cmp.Or(s.pin, host.Fingerprint))
 
 	row := func() vast.Instance {
-		return vast.Instance{ID: 55, Label: s.label, ActualStatus: "running", DPHTotal: s.rate, SSHHost: "127.0.0.1", SSHPort: host.Port}
+		return vast.Instance{ID: int64(s.contract), Label: s.label, ActualStatus: "running", DPHTotal: s.rate, SSHHost: "127.0.0.1", SSHPort: host.Port}
 	}
-	mux := p0Mux(t, []vast.Offer{p0Offer(7, 0.42)})
+	offers := []vast.Offer{p0Offer(7, 0.42)}
+	if s.replacement {
+		offers = append(offers, p0Offer(9, 0.50))
+	}
+	mux := p0Mux(t, offers)
+	mux.HandleFunc("/api/v0/asks/9/", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		var req vast.CreateRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !s.gone {
+			t.Error("rented a replacement before the first host was deleted")
+		}
+		s.creates++
+		s.label, s.contract, s.gone = req.Label, 56, false
+		s.host.Fail(0, 0)
+		_, _ = io.WriteString(w, `{"success":true,"new_contract":56}`)
+	})
+	mux.HandleFunc("/api/v0/instances/request_logs/55/", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result_url": "http://" + r.Host + "/logs"})
+	})
+	mux.HandleFunc("/logs", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, s.logs) })
 	mux.HandleFunc("/api/v0/asks/7/", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -163,13 +194,15 @@ func startLive(t *testing.T, s *liveSession) *liveSession {
 		if s.label != "" && !s.gone {
 			rows = append(rows, row())
 		}
+		s.inventories++
 		_, _ = w.Write([]byte(vasttest.Inventory(rows)))
 	})
-	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
+	detail := func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if r.Method == http.MethodDelete {
 			s.deletes++
+			s.inventories = 0
 			if s.deleteFails {
 				w.WriteHeader(http.StatusForbidden)
 				return
@@ -192,14 +225,16 @@ func startLive(t *testing.T, s *liveSession) *liveSession {
 		}
 		s.checks++
 		_ = json.NewEncoder(w).Encode(map[string]any{"instances": row()})
-	})
+	}
+	mux.HandleFunc("/api/v0/instances/55/", detail)
+	mux.HandleFunc("/api/v0/instances/56/", detail)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
 	s.out, s.interrupt, s.done = &syncBuffer{}, make(chan struct{}), make(chan error, 1)
-	s.rt = &Runtime{Vast: vast.New(srv.URL, "fixture-key"), Stdout: s.out, Stderr: s.out, Interrupt: s.interrupt}
+	s.rt = &Runtime{Vast: vast.New(srv.URL, "fixture-key"), Stdout: s.out, Stderr: s.out, Stdin: s.stdin, Interrupt: s.interrupt}
 	opt := upOptions(s.dir)
-	opt.Timeout, opt.Hold = 20*time.Second, true
+	opt.Timeout, opt.Hold, opt.Yes = cmp.Or(s.timeout, 20*time.Second), true, s.stdin == nil
 	go func() { s.done <- s.rt.Up(opt) }()
 	return s
 }

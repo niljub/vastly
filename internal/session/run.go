@@ -26,10 +26,14 @@ import (
 	"github.com/niljub/vastly/internal/sshx"
 	"github.com/niljub/vastly/internal/vast"
 	"github.com/niljub/vastly/internal/vram"
+	"golang.org/x/crypto/ssh"
 )
 
 // The container watchdog allows about 15 minutes without a heartbeat.
 var heartbeatEvery = 30 * time.Second
+
+// How long one host may take to accept SSH after Vast reports it running.
+var sshReadyTimeout = 3 * time.Minute
 
 type Runtime struct {
 	Vast       *vast.Client
@@ -448,6 +452,11 @@ func (rt *Runtime) upOnce(ctx context.Context, opt UpOptions, lease *activeLease
 		_ = SaveHostMeasure(offer.MachineID, offer.HostID, slow.MBps)
 		return rt.retryNextHost(opt, f, offer, err.Error(), slow.MBps)
 	}
+	// This says nothing about the download speed, so no measurement is saved.
+	var unavailable sshUnavailableError
+	if errors.As(err, &unavailable) && ctx.Err() == nil {
+		return rt.retryNextHost(opt, f, offer, err.Error(), 0)
+	}
 	return err
 }
 
@@ -464,8 +473,7 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 	st.SSHHost, st.SSHPort = inst.SSHHost, inst.SSHPort
 	st.DPHTotal = inst.DPHTotal
 	fmt.Fprintf(rt.out(), "actual:    $%g/hr\nssh:       %s:%d\n", st.DPHTotal, inst.SSHHost, inst.SSHPort)
-	deadline, _ := ctx.Deadline()
-	client, err := sshx.WaitSSHContext(ctx, inst.SSHHost, inst.SSHPort, "root", kp.Signer, deadline)
+	client, err := rt.waitSSH(ctx, inst, kp)
 	if err != nil {
 		return err
 	}
@@ -625,6 +633,17 @@ func (e pullStallError) Error() string {
 		return "image pull stalled"
 	}
 	return e.Reason
+}
+
+// sshUnavailableError is a host that Vast reports running but that never
+// accepted an SSH connection.
+type sshUnavailableError struct {
+	Limit time.Duration
+	Last  error
+}
+
+func (e sshUnavailableError) Error() string {
+	return fmt.Sprintf("SSH not ready within %s after Vast reported the host running (%v)", e.Limit, e.Last)
 }
 
 func (rt *Runtime) retryNextHost(opt UpOptions, f vast.Filter, offer vast.Offer, reason string, mbps float64) error {
@@ -788,6 +807,53 @@ func (rt *Runtime) waitRunning(ctx context.Context, st *State, stall *StallWatch
 			return nil, err
 		}
 	}
+}
+
+// waitSSH gives one host sshReadyTimeout, within the overall startup deadline.
+// Only sshUnavailableError allows another host.
+func (rt *Runtime) waitSSH(ctx context.Context, inst *vast.Instance, kp *sshx.KeyPair) (*ssh.Client, error) {
+	started := time.Now()
+	deadline := started.Add(sshReadyTimeout)
+	overall, bounded := ctx.Deadline()
+	bounded = bounded && !overall.After(deadline)
+	if bounded {
+		deadline = overall
+	}
+	fmt.Fprintf(rt.out(), "waiting for SSH, up to %s ...\n", time.Until(deadline).Round(time.Second))
+	prog := newProgressPrinter(rt.out())
+	defer prog.done()
+	last := errors.New("no answer")
+	client, err := sshx.WaitSSHContext(ctx, inst.SSHHost, inst.SSHPort, "root", kp.Signer, deadline, func(err error) {
+		last = err
+		line := fmt.Sprintf("ssh: not ready after %s: %v", time.Since(started).Truncate(10*time.Second), err)
+		prog.line(line[:min(len(line), 100)], false)
+	})
+	switch {
+	case err == nil:
+		prog.line("ssh: connected", true)
+		return client, nil
+	case errors.Is(ctx.Err(), context.Canceled) || sshx.Definitive(err):
+		return nil, err
+	case errors.Is(err, sshx.ErrAuth):
+		return nil, fmt.Errorf("the host answered but did not accept this computer's SSH key, so no other host is tried; check the SSH keys in your Vast account: %w", err)
+	case bounded || ctx.Err() != nil:
+		return nil, fmt.Errorf("startup timeout reached while waiting for SSH (%v)", last)
+	}
+	rt.showLastLog(ctx, inst.ID)
+	return nil, sshUnavailableError{Limit: sshReadyTimeout, Last: err}
+}
+
+// showLastLog prints the last container log line, which often names the cause.
+func (rt *Runtime) showLastLog(ctx context.Context, id int64) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	logs, err := rt.Vast.WithContext(ctx).FetchLogs(id)
+	logs = strings.TrimSpace(ansiRE.ReplaceAllString(logs, ""))
+	if err != nil || logs == "" {
+		return
+	}
+	line := logs[strings.LastIndexAny(logs, "\r\n")+1:]
+	fmt.Fprintf(rt.err(), "last container log: %s\n", redactSecrets(line))
 }
 
 func (rt *Runtime) waitHealthy(ctx context.Context, st *State, opt UpOptions, conn *link, stall *StallWatch, offer vast.Offer) error {

@@ -85,6 +85,9 @@ type Tunnel struct {
 // ErrHostKey means a different host answered.
 var ErrHostKey = errors.New("SSH host fingerprint mismatch")
 
+// ErrAuth means the host answered and refused this computer's key.
+var ErrAuth = errors.New("SSH key rejected")
+
 func hostKeyCallback() ssh.HostKeyCallback {
 	expected := strings.TrimSpace(os.Getenv("VASTLY_SSH_HOST_FINGERPRINT"))
 	if expected == "" {
@@ -146,6 +149,10 @@ func DialContext(ctx context.Context, host string, port int, user string, signer
 	}
 	if err != nil {
 		_ = conn.Close()
+		// The library has no typed error for this.
+		if strings.Contains(err.Error(), "unable to authenticate") {
+			err = fmt.Errorf("%w: %w", ErrAuth, err)
+		}
 		return nil, err
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
@@ -155,11 +162,21 @@ func DialContext(ctx context.Context, host string, port int, user string, signer
 	return ssh.NewClient(cc, chans, reqs), nil
 }
 
-func WaitSSH(host string, port int, user string, signer ssh.Signer, deadline time.Time) (*ssh.Client, error) {
-	return WaitSSHContext(context.Background(), host, port, user, signer, deadline)
+// Definitive reports failures that waiting for the same host cannot fix.
+func Definitive(err error) bool {
+	var algorithms *ssh.AlgorithmNegotiationError
+	return errors.Is(err, ErrHostKey) || errors.As(err, &algorithms)
 }
 
-func WaitSSHContext(ctx context.Context, host string, port int, user string, signer ssh.Signer, deadline time.Time) (*ssh.Client, error) {
+func WaitSSH(host string, port int, user string, signer ssh.Signer, deadline time.Time) (*ssh.Client, error) {
+	return WaitSSHContext(context.Background(), host, port, user, signer, deadline, nil)
+}
+
+// WaitSSHContext tries again until the host accepts a connection. failed, if
+// set, is called after each failed attempt. A wrong host key or an incompatible
+// host ends the wait at once. A rejected key does not, because Vast can install
+// it a few seconds after SSH starts, but it is reported over later failures.
+func WaitSSHContext(ctx context.Context, host string, port int, user string, signer ssh.Signer, deadline time.Time, failed func(error)) (*ssh.Client, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -176,12 +193,17 @@ func WaitSSHContext(ctx context.Context, host string, port int, user string, sig
 		if err == nil {
 			return c, nil
 		}
-		if errors.Is(err, ErrHostKey) {
-			return nil, err
-		}
-		last = err
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if Definitive(err) {
+			return nil, err
+		}
+		if !errors.Is(last, ErrAuth) {
+			last = err
+		}
+		if failed != nil {
+			failed(err)
 		}
 		wait := 3 * time.Second
 		if left := time.Until(deadline); left < wait {

@@ -5,6 +5,7 @@ package mockssh
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -22,6 +23,37 @@ type Host struct {
 	listener    net.Listener
 	mu          sync.Mutex
 	conns       []net.Conn
+	fault       Fault
+	faults      int
+}
+
+// Fault is a way for a host to fail before SSH is ready.
+type Fault int
+
+const (
+	Closes      Fault = iota + 1 // drops the connection before the handshake
+	Silent                       // never answers
+	RejectsKey                   // refuses the client's key
+	NoAlgorithm                  // shares no key exchange with the client
+)
+
+// Fail makes the next count connections fail. A negative count is permanent.
+func (h *Host) Fail(fault Fault, count int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.fault, h.faults = fault, count
+}
+
+func (h *Host) nextFault() Fault {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.faults == 0 {
+		return 0
+	}
+	if h.faults > 0 {
+		h.faults--
+	}
+	return h.fault
 }
 
 func Start(target string, exec func(string) int) (*Host, error) {
@@ -38,8 +70,14 @@ func Start(target string, exec func(string) int) (*Host, error) {
 		return nil, err
 	}
 	h := &Host{Port: ln.Addr().(*net.TCPAddr).Port, Fingerprint: ssh.FingerprintSHA256(signer.PublicKey()), target: target, exec: exec, listener: ln}
-	config := &ssh.ServerConfig{NoClientAuth: true}
-	config.AddHostKey(signer)
+	accept := &ssh.ServerConfig{NoClientAuth: true}
+	accept.AddHostKey(signer)
+	reject := &ssh.ServerConfig{PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) {
+		return nil, errors.New("unknown key")
+	}}
+	reject.AddHostKey(signer)
+	mismatch := &ssh.ServerConfig{NoClientAuth: true, Config: ssh.Config{KeyExchanges: []string{ssh.InsecureKeyExchangeDH1SHA1}}}
+	mismatch.AddHostKey(signer)
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -49,7 +87,17 @@ func Start(target string, exec func(string) int) (*Host, error) {
 			h.mu.Lock()
 			h.conns = append(h.conns, conn)
 			h.mu.Unlock()
-			go h.serve(conn, config)
+			switch h.nextFault() {
+			case Closes:
+				_ = conn.Close()
+			case Silent:
+			case RejectsKey:
+				go h.serve(conn, reject)
+			case NoAlgorithm:
+				go h.serve(conn, mismatch)
+			default:
+				go h.serve(conn, accept)
+			}
 		}
 	}()
 	return h, nil
