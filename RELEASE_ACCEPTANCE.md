@@ -6,16 +6,14 @@ Scope for 1.0: Vastly is a single-user CLI. The gate is no duplicate rental, no 
 
 ## Status
 
-Reconciled on 2026-12-30 at `bbbb396`. Each remaining item is passed, waived or release-blocking.
+Reconciled on 2026-12-31. The live-tested product code is `bbbb396`. Later commits change only this document, CI and release scripts. Each remaining item is passed, waived or release-blocking.
 
 **Release-blocking**
 
 | # | Item | State |
 |---|---|---|
-| 1 | One ordinary live rental with verified cleanup on `bbbb396` | Pending. Run separately. Nothing merges before it reports PASS |
-| 2 | `v1.0.0` cannot be tagged on the commit of its release candidate | Defect in the release script, not in the CLI. See Release procedure. The fix is prepared and tested, but not applied |
-| 3 | Merge #22, #21 and #1 in that order, with green CI after each | Pending, needs Nico's approval |
-| 4 | Release candidate tag checked with `.github/scripts/verify-release.sh` | Pending, needs Nico's approval. The attestation step and the public install have never run |
+| 1 | Merge #22, #21 and #1 in that order, with green CI after each | Pending, needs Nico's approval |
+| 2 | Release candidate tag checked with `.github/scripts/verify-release.sh` | Pending, needs Nico's approval. The attestation step and the public install have never run |
 
 **Waived for 1.0 by Nico on 2026-12-30. These were not tested live and did not pass.**
 
@@ -28,6 +26,8 @@ The live SSH reconnects under Live evidence are a different test: the socket was
 
 **Passed**
 
+- One ordinary live rental with verified cleanup on `bbbb396`. See Live evidence.
+- `v1.0.0` can be tagged on the commit of its release candidate. `check-packages.sh` sets `GORELEASER_CURRENT_TAG`, and CI packages `v0.0.0` on a commit that also has `v0.0.0-rc.1`. That case failed before the fix.
 - Every checked item below, on synthetic fixtures.
 - CI on `bbbb396`: all 11 jobs of [the pull request run](https://github.com/niljub/vastly/actions/runs/52590073081). The parallel [push run](https://github.com/niljub/vastly/actions/runs/52590063153) is marked failed only because GitHub had no macOS runner for one job.
 - Review of `1482052..bbbb396`, the only change since the last independent review: no release-blocking finding. See Review of the SSH limit.
@@ -38,7 +38,7 @@ The live SSH reconnects under Live evidence are a different test: the socket was
 |---|---|---|
 | #10 host key verification | Waived | Accepted limitation, confirmed by Nico |
 | #6, #7, #9, #13, #17, #19 open tests and polish | Waived | Deferred until after 1.0 in this document since `34c410b`. Nico has not named them one by one. No known safety defect among them |
-| #16 merged commit, public install, attestations, final gates | Release-blocking | Items 1 to 4 above |
+| #16 merged commit, public install, attestations, final gates | Release-blocking | Items 1 and 2 above |
 
 **Accepted limitations of 1.0**
 
@@ -73,11 +73,11 @@ The live SSH reconnects under Live evidence are a different test: the socket was
 | [vLLM, `qwen2.5-coder-7b`](https://github.com/niljub/vastly/pull/22#issuecomment-8156877698) | `57b5c75` | Stopped at the 7-minute pull limit, cleaned up, retry declined |
 | [vLLM, `qwen2.5-coder-7b`](https://github.com/niljub/vastly/pull/22#issuecomment-8158846302) | `57b5c75` | Passed: ready in 24 minutes with longer limits, inference, SSH reconnect, verified teardown. $0.56, of which $0.52 was download |
 | [llama.cpp, a 7B GGUF model](https://github.com/niljub/vastly/pull/22#issuecomment-8186761088) | `1482052` | Failed: Vast reported the host running, but its SSH installation was broken (`ssh: command not found`). `up` waited silently for 13 minutes until `down` was run. Cleanup took 4 seconds and was verified: null detail, two empty inventories, no lease record, settled billing. $0.031. Readiness, inference and the network switch were not reached |
-| Ordinary rental and cleanup | `bbbb396` | **Pending** |
+| [llama.cpp, a 7B GGUF model](https://github.com/niljub/vastly/pull/22#issuecomment-8237913487) | `bbbb396` | Passed: SSH after 2 minutes, ready in 3.5 minutes over HTTP/1.1, inference, 401 without the key, `down` in 4 seconds, verified deletion, settled billing. $0.014 |
 
 The test on `1482052` also confirmed HTTP/1.1 against the real API for `ls`, `price`, the rental and its deletion. The displayed download prices matched Vast's `inet_down_cost` on all five offers checked.
 
-Still run only on fixtures: a session that becomes ready over HTTP/1.1, retries just before readiness, and the SSH limit below, which was added after that test.
+Still run only on fixtures: recovery from an outage over HTTP/1.1, retries just before readiness, and giving up on a host without SSH.
 
 **SSH limit.** After Vast reports a host running, it has three minutes to accept SSH, within the overall startup limit. `up` shows the wait and the last error. When the limit passes, it prints the last container log line, deletes the rental, verifies the deletion and only then offers the next host. Interactive use asks again, and `--yes` covers retries up to the price cap as before. A rejected SSH key, a wrong host key, an incompatible SSH version and the overall limit never lead to another rental. No download speed is recorded. Image and model download limits are unchanged. TestLiveSessionOffersNextHostWithoutSSH, TestLiveSessionConnectsAfterSlowSSHStart, TestLiveSessionStopsAtOnceWhileWaitingForSSH, TestLiveSessionKeepsLeaseWhenHostWithoutSSHCannotBeDeleted, TestLiveSessionNeverReplacesHostForOtherSSHErrors. They also run in the native macOS and Windows jobs.
 
@@ -325,14 +325,14 @@ Status — fixed on tested paths.
 - [ ] Green CI on the release commit: race, vet, lint, six builds, packaged CLI replay, native Windows and macOS, archive reproducibility. Read this from the checks on that commit.
   Open: green on `bbbb396`. Repeat after each merge.
 - [ ] Independent review of the release commit.
-  Open: covered up to `bbbb396`. The release script fix still needs a look.
-- [ ] The four release-blocking items under Status.
+  Open: covered up to `bbbb396`. The release script fix after it is covered by its CI step.
+- [ ] The two release-blocking items under Status.
 
 ## Release procedure
 
 Every merge, tag and publication needs Nico's approval. Use Linux, with `gh` signed in as an owner.
 
-**0. The live test has passed.** Product code must still be what was tested:
+**1. Check that the product code is what was tested live.**
 
 ```bash
 TESTED=bbbb396454b6b30c7b0733902ece8db5e8fd4b9b
@@ -341,8 +341,6 @@ git diff --exit-code $TESTED origin/claude/pr21-blockers -- . ':!RELEASE_ACCEPTA
 ```
 
 Any output means that the live test no longer covers the code.
-
-**1. Fix the release script in #22.** GoReleaser reads the version from the tags on the commit and prefers `v1.0.0-rc.1` over `v1.0.0`. In a synthetic repository with both tags on one commit, `check-packages.sh v1.0.0` built `1.0.0-rc.1` archives and failed. The smallest fix sets `GORELEASER_CURRENT_TAG` to the requested version in `check-packages.sh`. Its regression test is a CI step that packages `v0.0.0` on a commit that also has `v0.0.0-rc.1`. It failed without the fix and passed with it.
 
 **2. Merge the stack.** Use merge commits, not squash or rebase, so that each result has exactly the files of #22. A local rehearsal gave the same tree at all three steps.
 

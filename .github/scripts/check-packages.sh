@@ -14,6 +14,9 @@ case "$#" in
     [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
     [[ $(git rev-parse --verify "refs/tags/$version^{commit}") == "$commit" ]]
     flags=(--skip=publish,announce)
+    # A final version shares its commit with its release candidate. Without
+    # this, GoReleaser would package the candidate's version.
+    export GORELEASER_CURRENT_TAG="$version"
     ;;
   *) echo "usage: $0 [vX.Y.Z]" >&2; exit 2 ;;
 esac
