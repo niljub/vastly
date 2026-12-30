@@ -12,7 +12,7 @@ Reconciled on 2026-12-31. The live-tested product code is `bbbb396`. Later commi
 
 | # | Item | State |
 |---|---|---|
-| 1 | Merge #22, #21 and #1 in that order, with green CI after each | Pending, needs Nico's approval |
+| 1 | Merge #22, #21 and #1 in that order, with green CI after each | Approved by Nico on 2026-12-31, waiting for CI |
 | 2 | Release candidate tag checked with `.github/scripts/verify-release.sh` | Pending, needs Nico's approval. The attestation step and the public install have never run |
 
 **Waived for 1.0 by Nico on 2026-12-30. These were not tested live and did not pass.**
@@ -51,7 +51,7 @@ The live SSH reconnects under Live evidence are a different test: the socket was
 - Tool calling depends on the model. `up` reports `tools: unreliable` when automatic calls fail, as `qwen2.5-coder-7b` did live.
 - A host that keeps rejecting the SSH key is held for the full three-minute SSH limit, because Vast can install the key a few seconds after SSH starts. It is then deleted, and no other host is tried.
 - A connection loss during the first completion request, just before readiness, ends the startup and deletes the loaded rental.
-- `vastly down` can refuse with `foreground lease is not visible` during the short moment in which `up` moves from a deleted host to the next one. It exits nonzero and `up` continues. Run it again, or press Ctrl-C in the `up` terminal. Retries after a slow download or a stalled pull already behaved this way. The SSH limit adds another way to get there. Found on 2026-12-30, not yet accepted by Nico.
+- `vastly down` can refuse with `foreground lease is not visible` during the short moment in which `up` moves from a deleted host to the next one. It exits nonzero and `up` continues. Run it again, or press Ctrl-C in the `up` terminal. Retries after a slow download or a stalled pull already behaved this way. The SSH limit adds another way to get there. Found on 2026-12-30, accepted by Nico on 2026-12-31.
 - One failed download measurement switches off slow-host detection for the rest of that startup, which the 45-minute limit still bounds.
 
 **Not observed live**
