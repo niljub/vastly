@@ -6,11 +6,39 @@ Scope for 1.0: Vastly is a single-user CLI. The gate is no duplicate rental, no 
 
 ## Status
 
-**Must happen before 1.0 is published.** None is a known defect in the code.
+Reconciled on 2026-12-30 at `bbbb396`. Each remaining item is passed, waived or release-blocking.
 
-1. **Unverified:** supervised network switch during a live session on the release commit, and `vastly down` while it reconnects. The test on `1482052` had no second network and never got a ready session. The fix for a dead API connection is covered by TestDeadConnectionIsNotReused, but the two sessions that became ready live only lost the SSH connection. The same session would also be the first one to become ready over HTTP/1.1.
-2. Review and merge #22, #21 and #1 in that order, so that the release commit is on `main`.
-3. A release candidate tag, checked with `.github/scripts/verify-release.sh`. The public install and the attestation step have never run.
+**Release-blocking**
+
+| # | Item | State |
+|---|---|---|
+| 1 | One ordinary live rental with verified cleanup on `bbbb396` | Pending. Run separately. Nothing merges before it reports PASS |
+| 2 | `v1.0.0` cannot be tagged on the commit of its release candidate | Defect in the release script, not in the CLI. See Release procedure. The fix is prepared and tested, but not applied |
+| 3 | Merge #22, #21 and #1 in that order, with green CI after each | Pending, needs Nico's approval |
+| 4 | Release candidate tag checked with `.github/scripts/verify-release.sh` | Pending, needs Nico's approval. The attestation step and the public install have never run |
+
+**Waived for 1.0 by Nico on 2026-12-30. These were not tested live and did not pass.**
+
+| Scenario | Live status | What simulated tests show | What they do not show |
+|---|---|---|---|
+| The computer switches networks during a live session | **Never run** | TestDeadConnectionIsNotReused: a dead API connection is replaced. TestLiveSessionRecoversFromOutage: SSH and API fail together, the session keeps its lease, port and endpoint | A real change of interface, address or DNS |
+| `vastly down` while the session reconnects | **Never run** | TestLiveSessionStopsAtOnceDuringOutage, case down: with every heartbeat failing, `down` ends the session with one verified delete | The same with the SSH host unreachable. The test's SSH host stays up |
+
+The live SSH reconnects under Live evidence are a different test: the socket was killed while the network stayed the same.
+
+**Passed**
+
+- Every checked item below, on synthetic fixtures.
+- CI on `bbbb396`: all 11 jobs of [the pull request run](https://github.com/niljub/vastly/actions/runs/52590073081). The parallel [push run](https://github.com/niljub/vastly/actions/runs/52590063153) is marked failed only because GitHub had no macOS runner for one job.
+- Review of `1482052..bbbb396`, the only change since the last independent review: no release-blocking finding. See Review of the SSH limit.
+
+**Unchecked items below**
+
+| Item | Class | Basis |
+|---|---|---|
+| #10 host key verification | Waived | Accepted limitation, confirmed by Nico |
+| #6, #7, #9, #13, #17, #19 open tests and polish | Waived | Deferred until after 1.0 in this document since `34c410b`. Nico has not named them one by one. No known safety defect among them |
+| #16 merged commit, public install, attestations, final gates | Release-blocking | Items 1 to 4 above |
 
 **Accepted limitations of 1.0**
 
@@ -23,10 +51,12 @@ Scope for 1.0: Vastly is a single-user CLI. The gate is no duplicate rental, no 
 - Tool calling depends on the model. `up` reports `tools: unreliable` when automatic calls fail, as `qwen2.5-coder-7b` did live.
 - A host that keeps rejecting the SSH key is held for the full three-minute SSH limit, because Vast can install the key a few seconds after SSH starts. It is then deleted, and no other host is tried.
 - A connection loss during the first completion request, just before readiness, ends the startup and deletes the loaded rental.
+- `vastly down` can refuse with `foreground lease is not visible` during the short moment in which `up` moves from a deleted host to the next one. It exits nonzero and `up` continues. Run it again, or press Ctrl-C in the `up` terminal. Retries after a slow download or a stalled pull already behaved this way. The SSH limit adds another way to get there. Found on 2026-12-30, not yet accepted by Nico.
 - One failed download measurement switches off slow-host detection for the rest of that startup, which the 45-minute limit still bounds.
 
 **Not observed live**
 
+- A network switch, and `down` during a reconnect (both waived above).
 - `qwen2.5-coder-32b`, `qwen4-35b-abliterated`, an inventory with several pages, a shutdown triggered by the watchdog, the watchdog's own API key, and any rental from Windows or macOS.
 
 **Deferred until after 1.0**
@@ -43,12 +73,21 @@ Scope for 1.0: Vastly is a single-user CLI. The gate is no duplicate rental, no 
 | [vLLM, `qwen2.5-coder-7b`](https://github.com/niljub/vastly/pull/22#issuecomment-8156877698) | `57b5c75` | Stopped at the 7-minute pull limit, cleaned up, retry declined |
 | [vLLM, `qwen2.5-coder-7b`](https://github.com/niljub/vastly/pull/22#issuecomment-8158846302) | `57b5c75` | Passed: ready in 24 minutes with longer limits, inference, SSH reconnect, verified teardown. $0.56, of which $0.52 was download |
 | [llama.cpp, a 7B GGUF model](https://github.com/niljub/vastly/pull/22#issuecomment-8186761088) | `1482052` | Failed: Vast reported the host running, but its SSH installation was broken (`ssh: command not found`). `up` waited silently for 13 minutes until `down` was run. Cleanup took 4 seconds and was verified: null detail, two empty inventories, no lease record, settled billing. $0.031. Readiness, inference and the network switch were not reached |
+| Ordinary rental and cleanup | `bbbb396` | **Pending** |
 
 The test on `1482052` also confirmed HTTP/1.1 against the real API for `ls`, `price`, the rental and its deletion. The displayed download prices matched Vast's `inet_down_cost` on all five offers checked.
 
 Still run only on fixtures: a session that becomes ready over HTTP/1.1, retries just before readiness, and the SSH limit below, which was added after that test.
 
 **SSH limit.** After Vast reports a host running, it has three minutes to accept SSH, within the overall startup limit. `up` shows the wait and the last error. When the limit passes, it prints the last container log line, deletes the rental, verifies the deletion and only then offers the next host. Interactive use asks again, and `--yes` covers retries up to the price cap as before. A rejected SSH key, a wrong host key, an incompatible SSH version and the overall limit never lead to another rental. No download speed is recorded. Image and model download limits are unchanged. TestLiveSessionOffersNextHostWithoutSSH, TestLiveSessionConnectsAfterSlowSSHStart, TestLiveSessionStopsAtOnceWhileWaitingForSSH, TestLiveSessionKeepsLeaseWhenHostWithoutSSHCannotBeDeleted, TestLiveSessionNeverReplacesHostForOtherSSHErrors. They also run in the native macOS and Windows jobs.
+
+**Review of the SSH limit** (`1482052..bbbb396`, by a session that did not write it):
+
+- Deadline: with the real three minutes, a host that closes every connection was given up after 180 seconds, then one verified delete, then one replacement.
+- Cancellation: Ctrl-C at six points from the end of the limit through cleanup and the next rental always ended with as many deletes as creates and no lease left. `down` at the same points did too, except for the refusal listed under Accepted limitations.
+- Retry restrictions: a rejected key, a wrong host key, no common algorithm and the overall timeout never rent another host.
+- Teardown: the next offer appears only after the deletion is verified. If it fails, the lease stays and nothing is rented.
+- Six deliberate breaks of these rules each made the tests fail. The new tests passed ten times in a row under the race detector, and so did the full suite once.
 
 **Pull limits.** The vLLM image has 10.9 GB in 32 layers. The status text appears to change only per layer, so a large layer can look idle while it downloads or unpacks. At the minimum accepted 200 Mb/s the download alone takes more than 7 minutes. The defaults are 15 minutes without a new status, 25 minutes per pull and 45 minutes for the whole startup. A stuck host is still given up and deleted, but after a full 25-minute attempt the overall limit may be too short for a second vLLM host. `--timeout` raises it.
 
@@ -284,8 +323,73 @@ Status — fixed on tested paths.
 ## Final gates
 
 - [ ] Green CI on the release commit: race, vet, lint, six builds, packaged CLI replay, native Windows and macOS, archive reproducibility. Read this from the checks on that commit.
+  Open: green on `bbbb396`. Repeat after each merge.
 - [ ] Independent review of the release commit.
-- [ ] The three steps under Status.
+  Open: covered up to `bbbb396`. The release script fix still needs a look.
+- [ ] The four release-blocking items under Status.
+
+## Release procedure
+
+Every merge, tag and publication needs Nico's approval. Use Linux, with `gh` signed in as an owner.
+
+**0. The live test has passed.** Product code must still be what was tested:
+
+```bash
+TESTED=bbbb396454b6b30c7b0733902ece8db5e8fd4b9b
+git fetch origin
+git diff --exit-code $TESTED origin/claude/pr21-blockers -- . ':!RELEASE_ACCEPTANCE.md' ':!.github'
+```
+
+Any output means that the live test no longer covers the code.
+
+**1. Fix the release script in #22.** GoReleaser reads the version from the tags on the commit and prefers `v1.0.0-rc.1` over `v1.0.0`. In a synthetic repository with both tags on one commit, `check-packages.sh v1.0.0` built `1.0.0-rc.1` archives and failed. The smallest fix sets `GORELEASER_CURRENT_TAG` to the requested version in `check-packages.sh`. Its regression test is a CI step that packages `v0.0.0` on a commit that also has `v0.0.0-rc.1`. It failed without the fix and passed with it.
+
+**2. Merge the stack.** Use merge commits, not squash or rebase, so that each result has exactly the files of #22. A local rehearsal gave the same tree at all three steps.
+
+```bash
+HEAD22=$(git rev-parse origin/claude/pr21-blockers)
+same() { git fetch -q origin && [[ $(git rev-parse "origin/$1^{tree}") == $(git rev-parse "$HEAD22^{tree}") ]] && echo "$1 matches"; }
+ci() { gh run list --workflow ci.yml --branch "$1" --commit "$(git rev-parse "origin/$1")"; }
+
+gh pr ready 22 && gh pr merge 22 --merge --match-head-commit "$HEAD22"
+same codex/v1-lease-safety && ci codex/v1-lease-safety
+gh pr ready 21 && gh pr merge 21 --merge --match-head-commit "$(git rev-parse origin/codex/v1-lease-safety)"
+same cursor/build-vastly-cli-1542 && ci cursor/build-vastly-cli-1542
+gh pr merge 1 --merge --match-head-commit "$(git rev-parse origin/cursor/build-vastly-cli-1542)"
+same main && ci main
+```
+
+Go on only when CI is green on the merged commit. If only the macOS job was cancelled for lack of a runner, use `gh run rerun RUN_ID --failed`. Keep the branches until 1.0 is published.
+
+**3. Release candidate.**
+
+```bash
+git switch main && git pull --ff-only
+git tag v1.0.0-rc.1 && git push origin v1.0.0-rc.1
+gh run list --workflow release.yml --branch v1.0.0-rc.1
+gh run watch RUN_ID --exit-status
+gh release view v1.0.0-rc.1 --json isDraft,isPrerelease,assets
+bash .github/scripts/verify-release.sh v1.0.0-rc.1
+```
+
+Expected: a draft prerelease with six archives and `checksums.txt`, and a last line starting with `OK:`. The script installs the exact public tag with an empty cache, checks the attestation of all seven files against `release.yml` and the tag, checks the checksums and starts the Linux binary. The draft job waits for CI, so a missing macOS runner also stops the release. Rerun it as above, and do not tag again.
+
+**4. Final version, on the same commit.** Repeat step 3 with `v1.0.0`. Report the results, and publish only after approval:
+
+```bash
+gh release edit v1.0.0 --draft=false --latest
+```
+
+**5. Rollback.**
+
+| When | Do |
+|---|---|
+| Before a tag | `git revert -m 1 MERGE_COMMIT` on `main` |
+| The candidate fails | Delete its draft, keep the tag, fix it and tag `v1.0.0-rc.2` |
+| `v1.0.0` is tagged but not published | Delete the draft and keep the tag. `go install` can already fetch it, so the fix is `v1.0.1` |
+| `v1.0.0` is published | `gh release delete v1.0.0` without `--cleanup-tag`. Release `v1.0.1` with the fix and `retract v1.0.0` in `go.mod`. Until then `go install ...@latest` still gives `v1.0.0` |
+
+Never move or reuse a tag, because module versions are cached publicly. Users run `vastly ls` and `vastly down` before they change versions, and never delete `state.json` or `cleanup.json`. There is no earlier release to return to.
 
 ## First recovery batch
 
