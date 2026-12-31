@@ -1,50 +1,141 @@
 # vastly
 
-Vastly rents a GPU on Vast.ai, starts an OpenAI-compatible model server and
-connects it to a local port over SSH. **Rentals cost money from creation,
-including time spent downloading, starting and cleaning up.**
+[**Quick start**](#quick-start) | [**Commands**](#commands) | [**Models**](#models) | [**FAQ**](#faq) | [**Details**](#details)
 
-## Install and try it
+[![CI](https://github.com/niljub/vastly/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/niljub/vastly/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/niljub/vastly?sort=semver)](https://github.com/niljub/vastly/releases)
+[![Go reference](https://pkg.go.dev/badge/github.com/niljub/vastly.svg)](https://pkg.go.dev/github.com/niljub/vastly)
+[![Go version](https://img.shields.io/github/go-mod/go-version/niljub/vastly)](go.mod)
+![Platforms](https://img.shields.io/badge/platform-linux%20%7C%20macOS%20%7C%20windows-lightgrey)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/niljub/vastly?style=social)](https://github.com/niljub/vastly/stargazers)
 
-Build this candidate from the repository root with Go 1.26.12.
+**Rent a GPU on [Vast.ai](https://vast.ai), run an open model on it, and use it
+like the OpenAI API. One command to start, one to stop.**
+
+Vastly picks a matching offer, asks before renting, starts vLLM or llama.cpp,
+and opens a private endpoint on your computer through SSH. When you stop, it
+deletes the GPU and checks that it is gone.
+
+> **This costs real money.** Billing starts when you confirm the rental and
+> includes download and startup time. Hosts may charge for downloads on top of
+> the hourly price. Always finish with `vastly down`.
+
+## Quick start
+
+**1. Install** with Go 1.26 or newer, or download a
+[release](https://github.com/niljub/vastly/releases) for your system:
 
 ```bash
-go build -o vastly ./cmd/vastly
-./vastly --version
-./vastly models
+go install github.com/niljub/vastly/cmd/vastly@latest
 ```
 
-On Windows, build with `go build -o vastly.exe ./cmd/vastly` and run
-`.\vastly.exe`. For a published version, choose a matching
-[release](https://github.com/niljub/vastly/releases) or install its exact tag
-with `go install github.com/niljub/vastly/cmd/vastly@TAG`. Replace `TAG` with
-an existing version including the leading `v`. Check `vastly --version`.
-
-Set `VAST_API_KEY` privately or use the Vast CLI key file at
-`~/.config/vastai/vast_api_key`. Use the same account and local configuration in both terminals.
+**2. Add your Vast.ai API key.** Vastly also finds the key saved by the Vast CLI
+in `~/.config/vastai/vast_api_key`.
 
 ```bash
-./vastly price qwen2.5-coder-7b --max-price 0.80
-./vastly up qwen2.5-coder-7b --max-price 0.80
+export VAST_API_KEY=...
 ```
 
-`price` checks live offers without renting. Review the specific offer in
-`up` before confirming. Leave that terminal open. Once the endpoint is ready,
-use a client that reads `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `MODEL` from
-the private `endpoint.env` in your Vastly configuration directory. The CLI
-prints its path. For a project dotenv file, explicitly add `--env-file .env`
-to `up`. With goose installed, run `./vastly goose` in a second terminal.
-It requires an active Vastly session. It excludes provider and model-host keys
-from the child environment and leaves client configuration untouched.
+**3. Check prices.** This rents nothing.
 
-Press **Ctrl-C** in the first terminal or run `./vastly down` in the second.
-Check `./vastly ls` and confirm teardown in the Vast console if uncertain.
+```bash
+vastly price qwen2.5-coder-7b --max-price 0.40
+```
 
-## Choosing a model and host
+**4. Start.** Review the offer, type `y`, and leave this terminal open. The first
+start can take 25 minutes, because the vLLM image alone is about 11 GB.
 
-- The shipped catalog includes `qwen4-35b-abliterated` (llama.cpp, GGUF
-  `UD-Q4_K_XL`) and `qwen2.5-coder-7b` / `qwen2.5-coder-32b` (vLLM, safetensors).
-  `vastly models add ORG/REPO --name ALIAS` pins a public Hugging Face commit.
+```bash
+vastly up qwen2.5-coder-7b --max-price 0.40
+```
+
+**5. Use it** in a second terminal once you see `endpoint ready`. `up` prints the
+path of a private settings file.
+
+```bash
+source "/path/printed/by/up/endpoint.env"
+curl "$OPENAI_BASE_URL/chat/completions" \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d "{\"model\": \"$MODEL\", \"messages\": [{\"role\": \"user\", \"content\": \"Hello\"}]}"
+```
+
+Any client that accepts an OpenAI base URL, key and model works the same way.
+For [goose](https://github.com/block/goose), run `vastly goose`.
+
+**6. Stop** with Ctrl-C in the first terminal, or in the second:
+
+```bash
+vastly down
+vastly ls      # should say: no active instances
+```
+
+If anything looks wrong, check the [Vast console](https://cloud.vast.ai/instances/).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `vastly models` | List the available models |
+| `vastly models add ORG/REPO --name NAME` | Add a public Hugging Face model |
+| `vastly price MODEL` | Show live prices and download costs, without renting |
+| `vastly up MODEL` | Rent a GPU and keep the endpoint open |
+| `vastly status` | Show the session, its endpoint and the estimated cost |
+| `vastly ls` | List every active instance on your account |
+| `vastly down` | Delete the current instance |
+| `vastly goose` | Start goose with the current endpoint |
+| `vastly hosts` | Show remembered download speeds |
+
+Add `--help` to any command for its options.
+
+## Models
+
+| Name | Runs on | Automatic tool calls |
+|---|---|---|
+| `qwen2.5-coder-7b` | vLLM | Unreliable |
+| `qwen2.5-coder-32b` | vLLM | Not tested |
+| `qwen4-35b-abliterated` | llama.cpp | Reported as working |
+
+## FAQ
+
+### What will it cost?
+
+`--max-price` limits the hourly price only, $1.20 by default. It does not limit
+downloads or your total bill. In one test, downloads cost $0.52 and the GPU and
+disk $0.03. `vastly price` shows both rates before you rent.
+
+### Why does `up` refuse to rent?
+
+Vastly runs one session at a time. Run `vastly ls` to see what is still active
+and `vastly down` to delete it. If a record cannot be cleared, see
+[Recovery and configuration](#recovery-and-configuration).
+
+### Why does `down` say "another vastly command owns this session"?
+
+While `up` moves to another machine, `down` can be refused for a moment. Try
+again, or press Ctrl-C in the terminal running `up`.
+
+### What if my computer crashes or loses its connection?
+
+Vastly reconnects after short interruptions of up to two minutes. If your
+computer fails, a watchdog in the container tries to delete the instance after
+about 15 minutes. It is a safety net, not a spending limit. Run `vastly ls` and
+`vastly down` when you are back.
+
+### Why does the model print a command instead of running it?
+
+Some models do not call tools reliably. Check the [Models](#models) table.
+
+### Can I use it for confidential data?
+
+Not unless you verify the SSH host yourself. By default, any host key is accepted.
+
+## Details
+
+### Choosing a model and host
+
+- `vastly models add ORG/REPO --name ALIAS` pins a public Hugging Face commit.
   Use `--quant TIER` for GGUF and `--replace` to replace a user alias.
   Shipped names are reserved. Exact repository IDs take precedence over aliases.
   Specify the quant when a repository has multiple entries.
@@ -69,7 +160,7 @@ Check `./vastly ls` and confirm teardown in the Vast console if uncertain.
   three minutes of completion are allowed to continue. Use `vastly hosts` to inspect the seven-day
   cache and `vastly hosts clear` to reset it.
 
-## Costs and startup
+### Costs and startup
 
 `--max-price` defaults to **$1.20/hour** and must be finite and positive.
 Vastly requests a quote for the specified storage allocation. `price` and the
@@ -105,8 +196,14 @@ nonempty assistant reply from `/v1/chat/completions`. The tools column reports
 automatic tool-call reliability separately. A model marked `unreliable` may
 print a command instead of calling a tool.
 
-## Recovery and configuration
+### Recovery and configuration
 
+- `up` writes `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `MODEL` to a private
+  `endpoint.env` in the Vastly configuration directory. For a project dotenv
+  file, add `--env-file .env`. Use the same account and configuration directory
+  in both terminals.
+- `vastly goose` requires an active session. It excludes provider and model-host
+  keys from the child environment and leaves client configuration untouched.
 - One foreground session owns a lock in the user configuration directory.
   Keep `VASTLY_CONFIG_DIR` consistent if you override it. A second `up` cannot
   take over a running session. The operating system releases the lock when the
@@ -166,16 +263,25 @@ print a command instead of calling a tool.
   or `vastly down ID`, and check the Vast console. The hourly rate cap limits the
   price per hour, not the total.
 
-## Release checks
+### Build from source
 
-CI covers Linux tests, native Windows and macOS smoke tests, and Linux,
-macOS and Windows builds for amd64 and arm64. Packaging compares two builds
-and checks a local module installation. A release tag creates a draft after
-CI, with SHA-256 checksums, notices and attestations. Before publishing,
-verify the public install, native lifecycle and rollback, and review source
-and unstripped binary dependency reports. See [CONTRIBUTING.md](CONTRIBUTING.md)
-for the verification commands and remaining release gates.
+```bash
+git clone https://github.com/niljub/vastly && cd vastly
+go build -o vastly ./cmd/vastly
+./vastly --version
+```
+
+On Windows, use `go build -o vastly.exe ./cmd/vastly` and `.\vastly.exe`. CI and
+releases use Go 1.26.12. Releases come with SHA-256 checksums and
+[attestations](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations):
+`gh attestation verify FILE --repo niljub/vastly`.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for tests, connectors and releases, and
+[RELEASE_ACCEPTANCE.md](RELEASE_ACCEPTANCE.md) for what was tested and the known
+limitations.
 
 ## License
 
-MIT. See [third-party notices](THIRD_PARTY_NOTICES).
+MIT. See [LICENSE](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES).
