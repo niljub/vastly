@@ -1,6 +1,9 @@
 package catalog
 
 import (
+	"encoding/json"
+	"os"
+	"strconv"
 	"testing"
 )
 
@@ -39,5 +42,41 @@ func TestToolsStatusMeasuredOverridesShipped(t *testing.T) {
 	recs, err := LoadToolResults()
 	if err != nil || len(recs) != 1 || recs[0].MeasuredAt.IsZero() {
 		t.Fatalf("persist: %+v %v", recs, err)
+	}
+}
+
+// Benchmark the same lookup path used by the list command, including one file
+// read and decode for the entire catalog.
+func BenchmarkListToolStatus(b *testing.B) {
+	b.Setenv("VASTLY_CONFIG_DIR", b.TempDir())
+	const count = 10000
+	models := make([]Model, count)
+	records := make([]ToolRecord, count)
+	for i := range models {
+		name := "demo-" + strconv.Itoa(i)
+		models[i] = Model{Name: name, Backend: "vllm"}
+		records[i] = ToolRecord{Name: name, Backend: "vllm", Status: ToolsOK}
+	}
+	path, err := toolsPath()
+	if err != nil {
+		b.Fatal(err)
+	}
+	blob, err := json.Marshal(toolsFile{Results: records})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(path, blob, 0o600); err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		index, err := LoadToolIndex()
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, m := range models {
+			if index.Status(m) != ToolsOK {
+				b.Fatal("wrong result")
+			}
+		}
 	}
 }

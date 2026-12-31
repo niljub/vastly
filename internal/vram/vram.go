@@ -58,3 +58,26 @@ func finish(weights, kv int64) Estimate {
 func FormatGB(n int64) string {
 	return fmt.Sprintf("%.1f GB", float64(n)/(1000*1000*1000))
 }
+
+// ValidateFit rejects unknown dimensions and arithmetic overflow before any
+// estimate is converted to a GPU or disk requirement.
+func ValidateFit(weights, params int64, dtype string, layers, heads, dim, ctx int) error {
+	if weights <= 0 || params < 0 || params > math.MaxInt64/int64(DTypeBytes(dtype)) {
+		return fmt.Errorf("invalid or overflowing weight size")
+	}
+	weights = max(weights, params*int64(DTypeBytes(dtype)))
+	if weights > math.MaxInt64-overheadBytes {
+		return fmt.Errorf("weight size overflows memory estimate")
+	}
+	kv := int64(2 * kvElemBytes)
+	for _, n := range []int{layers, heads, dim, ctx} {
+		if n <= 0 || int64(n) > math.MaxInt64/kv {
+			return fmt.Errorf("missing or overflowing layer, head or context dimensions")
+		}
+		kv *= int64(n)
+	}
+	if weights > math.MaxInt64-overheadBytes-kv {
+		return fmt.Errorf("total memory estimate overflows")
+	}
+	return nil
+}

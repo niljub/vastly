@@ -60,3 +60,40 @@ func TestAliasIncludesQuant(t *testing.T) {
 		t.Fatal("alias should include quant")
 	}
 }
+
+func TestMissingRepoQuantCannotResolveAnUnrelatedAlias(t *testing.T) {
+	t.Setenv("VASTLY_CONFIG_DIR", t.TempDir())
+	shipped := Defaults()[2]
+	if err := Add(Model{Name: shipped.Repo, Repo: "org/other", Backend: "llamacpp", Quant: "Q4_K_M"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{shipped.Repo, shipped.Name} {
+		if m, err := LookupSpec(key, "Q4_K_M"); err == nil {
+			t.Fatalf("unavailable quant selected %+v", m)
+		}
+	}
+}
+
+func TestReplacingUserAliasRequiresConsent(t *testing.T) {
+	t.Setenv("VASTLY_CONFIG_DIR", t.TempDir())
+	first := Model{Name: "demo", Repo: "org/first", Backend: "vllm"}
+	other := Model{Name: "DEMO", Repo: "org/second", Backend: "vllm"}
+	if err := Add(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := Add(other); err == nil || !strings.Contains(err.Error(), "--replace") {
+		t.Fatalf("unexpected consent error %v", err)
+	}
+	if m, err := Lookup("demo"); err != nil || m.Repo != first.Repo {
+		t.Fatalf("alias was overwritten %+v %v", m, err)
+	}
+	if err := SaveModel(other, true); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := Lookup("demo"); err != nil || m.Repo != other.Repo {
+		t.Fatalf("replacement failed %+v %v", m, err)
+	}
+	if err := SaveModel(Defaults()[0], true); err == nil {
+		t.Fatal("replaced shipped alias")
+	}
+}

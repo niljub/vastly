@@ -47,3 +47,21 @@ func TestDTypeBytes(t *testing.T) {
 		t.Fatal("dtype sizes")
 	}
 }
+
+func TestValidateFitRejectsUnknownAndOverflow(t *testing.T) {
+	const huge = 1 << 62
+	for _, in := range []struct {
+		bytes, params           int64
+		layers, heads, dim, ctx int
+	}{
+		{0, 0, 1, 1, 1, 1}, {1, 0, 0, 1, 1, 1}, {1, 0, 1, 1, 0, 1}, {1, 0, 1, 1, 1, -1},
+		{1, huge, 1, 1, 1, 1}, {1, 0, 1 << 30, 1 << 30, 8, 2}, {1<<63 - 1, 0, 1, 1, 1, 1},
+	} {
+		if err := ValidateFit(in.bytes, in.params, "BF16", in.layers, in.heads, in.dim, in.ctx); err == nil {
+			t.Errorf("accepted %+v", in)
+		}
+	}
+	if err := ValidateFit(9_800_000_000, 1, "BF16", 28, 4, 128, 8192); err != nil {
+		t.Fatal(err)
+	}
+}

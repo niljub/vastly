@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -23,10 +24,24 @@ type KeyPair struct {
 }
 
 func LoadOrCreate(path string) (*KeyPair, error) {
-	if b, err := os.ReadFile(path); err == nil {
+	info, err := os.Lstat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("expected a regular SSH key file")
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
 		signer, err := ssh.ParsePrivateKey(b)
 		if err != nil {
 			return nil, fmt.Errorf("parse ssh key: %w", err)
+		}
+		if err := os.Chmod(path, 0o600); err != nil {
+			return nil, err
 		}
 		pub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
 		return &KeyPair{PrivatePath: path, Public: pub, Signer: signer}, nil
@@ -39,7 +54,15 @@ func LoadOrCreate(path string) (*KeyPair, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := pem.Encode(file, block); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	if err := file.Close(); err != nil {
 		return nil, err
 	}
 	signer, err := ssh.NewSignerFromKey(priv)
@@ -56,6 +79,27 @@ type Tunnel struct {
 	Local    string
 	wg       sync.WaitGroup
 	closed   chan struct{}
+	shutdown sync.Once
+}
+
+// ErrHostKey means a different host answered.
+var ErrHostKey = errors.New("SSH host fingerprint mismatch")
+
+// ErrAuth means the host answered and refused this computer's key.
+var ErrAuth = errors.New("SSH key rejected")
+
+func hostKeyCallback() ssh.HostKeyCallback {
+	expected := strings.TrimSpace(os.Getenv("VASTLY_SSH_HOST_FINGERPRINT"))
+	if expected == "" {
+		// Ephemeral hosts currently have no provider-supplied fingerprint.
+		return ssh.InsecureIgnoreHostKey()
+	}
+	return func(_ string, _ net.Addr, key ssh.PublicKey) error {
+		if ssh.FingerprintSHA256(key) != expected {
+			return ErrHostKey
+		}
+		return nil
+	}
 }
 
 func Dial(host string, port int, user string, signer ssh.Signer, timeout time.Duration) (*ssh.Client, error) {
@@ -86,15 +130,7 @@ func DialContext(ctx context.Context, host string, port int, user string, signer
 		_ = conn.Close()
 		return nil, err
 	}
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-stop:
-		}
-	}()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	var auth []ssh.AuthMethod
 	if signer != nil {
 		auth = []ssh.AuthMethod{ssh.PublicKeys(signer)}
@@ -102,26 +138,45 @@ func DialContext(ctx context.Context, host string, port int, user string, signer
 	cfg := &ssh.ClientConfig{
 		User:            user,
 		Auth:            auth,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // ephemeral Vast hosts; pinning is out of scope
+		HostKeyCallback: hostKeyCallback(),
 		Timeout:         time.Until(deadline),
 	}
 	cc, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	stop()
+	if ctx.Err() != nil {
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		_ = conn.Close()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		// The library has no typed error for this.
+		if strings.Contains(err.Error(), "unable to authenticate") {
+			err = fmt.Errorf("%w: %w", ErrAuth, err)
 		}
 		return nil, err
 	}
-	_ = conn.SetDeadline(time.Time{})
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	return ssh.NewClient(cc, chans, reqs), nil
 }
 
-func WaitSSH(host string, port int, user string, signer ssh.Signer, deadline time.Time) (*ssh.Client, error) {
-	return WaitSSHContext(context.Background(), host, port, user, signer, deadline)
+// Definitive reports failures that waiting for the same host cannot fix.
+func Definitive(err error) bool {
+	var algorithms *ssh.AlgorithmNegotiationError
+	return errors.Is(err, ErrHostKey) || errors.As(err, &algorithms)
 }
 
-func WaitSSHContext(ctx context.Context, host string, port int, user string, signer ssh.Signer, deadline time.Time) (*ssh.Client, error) {
+func WaitSSH(host string, port int, user string, signer ssh.Signer, deadline time.Time) (*ssh.Client, error) {
+	return WaitSSHContext(context.Background(), host, port, user, signer, deadline, nil)
+}
+
+// WaitSSHContext tries again until the host accepts a connection. failed, if
+// set, is called after each failed attempt. A wrong host key or an incompatible
+// host ends the wait at once. A rejected key does not, because Vast can install
+// it a few seconds after SSH starts, but it is reported over later failures.
+func WaitSSHContext(ctx context.Context, host string, port int, user string, signer ssh.Signer, deadline time.Time, failed func(error)) (*ssh.Client, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -138,9 +193,17 @@ func WaitSSHContext(ctx context.Context, host string, port int, user string, sig
 		if err == nil {
 			return c, nil
 		}
-		last = err
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if Definitive(err) {
+			return nil, err
+		}
+		if !errors.Is(last, ErrAuth) {
+			last = err
+		}
+		if failed != nil {
+			failed(err)
 		}
 		wait := 3 * time.Second
 		if left := time.Until(deadline); left < wait {
@@ -177,25 +240,30 @@ func StartTunnel(client *ssh.Client, localPort, remotePort int) (*Tunnel, error)
 		Local:    ln.Addr().String(),
 		closed:   make(chan struct{}),
 	}
+	go func() {
+		_ = client.Wait()
+		t.stop()
+	}()
 	t.wg.Add(1)
 	go func() {
 		defer t.wg.Done()
 		for {
 			local, err := ln.Accept()
 			if err != nil {
-				select {
-				case <-t.closed:
-					return
-				default:
-					return
-				}
+				t.stop()
+				return
 			}
 			t.wg.Add(1)
 			go func() {
 				defer t.wg.Done()
 				defer func() { _ = local.Close() }()
-				remote, err := client.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", remotePort))
+				ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				remote, err := client.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", remotePort))
+				cancel()
 				if err != nil {
+					if errors.Is(err, context.DeadlineExceeded) {
+						t.stop()
+					}
 					return
 				}
 				defer func() { _ = remote.Close() }()
@@ -214,46 +282,78 @@ func (t *Tunnel) Client() *ssh.Client {
 	return t.client
 }
 
+const maxCommandOutput = 64 << 10
+
+// stdout and stderr are copied by separate goroutines. Keep draining both
+// streams after reaching the cap so a noisy remote cannot block completion.
+type commandOutput struct {
+	mu        sync.Mutex
+	buf       strings.Builder
+	truncated bool
+}
+
+func (b *commandOutput) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := min(len(p), maxCommandOutput-b.buf.Len())
+	_, _ = b.buf.Write(p[:n])
+	b.truncated = b.truncated || n < len(p)
+	return len(p), nil
+}
+
 func Run(client *ssh.Client, cmd string, timeout time.Duration) (string, error) {
+	return RunContext(context.Background(), client, cmd, timeout)
+}
+
+// RunContext includes channel negotiation in the timeout. SSH does not
+// support cancelling NewSession, so expiry must close the transport.
+func RunContext(ctx context.Context, client *ssh.Client, cmd string, timeout time.Duration) (string, error) {
 	if client == nil {
 		return "", fmt.Errorf("ssh client is nil")
 	}
-	session, err := client.NewSession()
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = session.Close() }()
-	done := make(chan struct{})
-	var out []byte
-	var runErr error
-	go func() {
-		out, runErr = session.CombinedOutput(cmd)
-		close(done)
-	}()
 	if timeout <= 0 {
 		timeout = 8 * time.Second
 	}
-	select {
-	case <-done:
-		return string(out), runErr
-	case <-time.After(timeout):
-		_ = session.Close()
-		return "", fmt.Errorf("ssh command timeout")
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
+	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stop()
+
+	session, err := client.NewSession()
+	var out commandOutput
+	if err == nil {
+		session.Stdout, session.Stderr = &out, &out
+		err = session.Run(cmd)
+		_ = session.Close()
+	}
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("SSH command: %w", ctx.Err())
+	}
+	if err != nil {
+		return "", err
+	}
+	if out.truncated {
+		return "", fmt.Errorf("SSH command output exceeds %d bytes", maxCommandOutput)
+	}
+	return out.buf.String(), nil
+}
+
+// Done closes on loss of the underlying SSH transport or listener.
+func (t *Tunnel) Done() <-chan struct{} { return t.closed }
+
+func (t *Tunnel) stop() {
+	t.shutdown.Do(func() {
+		close(t.closed)
+		_ = t.listener.Close()
+		_ = t.client.Close()
+	})
 }
 
 func (t *Tunnel) Close() error {
-	select {
-	case <-t.closed:
-	default:
-		close(t.closed)
-	}
-	if t.listener != nil {
-		_ = t.listener.Close()
-	}
-	if t.client != nil {
-		_ = t.client.Close()
-	}
+	t.stop()
 	done := make(chan struct{})
 	go func() {
 		t.wg.Wait()

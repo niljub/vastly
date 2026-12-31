@@ -9,7 +9,7 @@ func goodOffer(id int64, name string, price, dlperf, inet, bw float64, cap int) 
 	return Offer{
 		ID: id, GPUName: name, GPURAM: 49152, GPUTotalRAM: 49152, GPUMemBW: bw,
 		NumGPUs: 1, DPHTotal: price, DLPerf: dlperf, DiskSpace: 120,
-		CUDAMaxGood: 12.4, ComputeCap: cap, CPUArch: "amd64", Verification: "verified",
+		CUDAMaxGood: 12.9, ComputeCap: cap, CPUArch: "amd64", Verification: "verified",
 		Reliability2: 0.99, InetDown: inet, Rentable: true,
 	}
 }
@@ -20,7 +20,7 @@ func TestFilterAndPriceRange(t *testing.T) {
 		goodOffer(2, "A100", 0.90, 50, 1200, 1500, 800),
 		{ID: 3, GPUName: "RTX 3060", GPURAM: 8192, DPHTotal: 0.10, DLPerf: 8, DiskSpace: 40, ComputeCap: 860, GPUMemBW: 360, CUDAMaxGood: 12, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 500, Rentable: true},
 		goodOffer(4, "H100", 1.50, 80, 2000, 2000, 900),
-		{ID: 5, GPUName: "L40S", GPURAM: 40960, GPUTotalRAM: 40960, DPHTotal: 0.70, DLPerf: 40, DiskSpace: 20, ComputeCap: 890, GPUMemBW: 864, CUDAMaxGood: 12.2, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900, Rentable: true},
+		{ID: 5, GPUName: "L40S", GPURAM: 40960, GPUTotalRAM: 40960, DPHTotal: 0.70, DLPerf: 40, DiskSpace: 20, ComputeCap: 890, GPUMemBW: 864, CUDAMaxGood: 12.9, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 900, Rentable: true},
 	}
 	f := DefaultFilter("llamacpp")
 	f.MinVRAMMB = 24000
@@ -219,5 +219,64 @@ func TestSummarizeEmpty(t *testing.T) {
 	pr := SummarizePrices(nil, 0)
 	if pr.Count != 0 {
 		t.Fatal(pr)
+	}
+}
+
+func TestSingleDeviceFitAndMissingCapacity(t *testing.T) {
+	f := DefaultFilter("vllm")
+	f.MinVRAMMB = 16174
+	f.MaxPrice = 1.20
+	f.DiskGB = 56
+	good := goodOffer(1, "gpu", 0.55, 20, 800, 1000, 890)
+	good.NumGPUs = 2
+	good.GPURAM = 17972
+	good.GPUTotalRAM = 2 * good.GPURAM
+	if fit := FilterOffers([]Offer{good}, f); len(fit) != 1 {
+		t.Fatal("single GPU fits with 90% utilization")
+	}
+	for i, mutate := range []func(*Offer){
+		func(o *Offer) { o.GPURAM = 16384; o.GPUTotalRAM = 32768 },
+		func(o *Offer) { o.GPURAM = 17971; o.GPUTotalRAM = 2 * o.GPURAM },
+		func(o *Offer) { o.NumGPUs = 0 }, func(o *Offer) { o.GPURAM = 0 },
+		func(o *Offer) { o.CUDAMaxGood = 0 }, func(o *Offer) { o.CPUArch = "" },
+		func(o *Offer) { o.GPUName = "" }, func(o *Offer) { o.GPUTotalRAM = 12000 },
+	} {
+		bad := good
+		mutate(&bad)
+		if fit := FilterOffers([]Offer{bad}, f); len(fit) != 0 {
+			t.Errorf("accepted case %d: %+v", i, bad)
+		}
+	}
+}
+
+func TestPriceSummaryCarriesActualDCMarkers(t *testing.T) {
+	cheap := goodOffer(1, "gpu", .10, 1, 800, 1200, 850)
+	mid := goodOffer(2, "gpu", .40, 2, 800, 800, 850)
+	mid.Datacenter = true
+	fast := goodOffer(3, "gpu", .90, 30, 800, 800, 850)
+	fast.Datacenter = true
+	pr := SummarizePrices([]Offer{fast, cheap, mid}, 9_800_000_000)
+	if pr.ChosenOffer.ID != cheap.ID || pr.TypicalOffer.ID != mid.ID || pr.FastestOffer.ID != fast.ID || !pr.TypicalOffer.IsDatacenter() || !pr.FastestOffer.IsDatacenter() {
+		t.Fatalf("%+v", pr)
+	}
+}
+
+// The pinned images refuse to start on an older CUDA driver, after billing began.
+func TestDefaultFilterMeetsImageCUDA(t *testing.T) {
+	for _, tc := range []struct {
+		backend string
+		cuda    float64
+		want    int
+	}{
+		{"vllm", 12.8, 0}, {"vllm", 12.9, 1}, {"vllm", 13.0, 1},
+		{"llamacpp", 12.4, 0}, {"llamacpp", 12.7, 0}, {"llamacpp", 12.8, 1},
+	} {
+		o := goodOffer(1, "L40S", 0.5, 35, 800, 864, 890)
+		o.CUDAMaxGood = tc.cuda
+		f := DefaultFilter(tc.backend)
+		f.MaxPrice, f.MinVRAMMB, f.DiskGB = 1.2, 16000, 40
+		if got := FilterOffers([]Offer{o}, f); len(got) != tc.want {
+			t.Errorf("%s with CUDA %.1f: %d offers, want %d", tc.backend, tc.cuda, len(got), tc.want)
+		}
 	}
 }

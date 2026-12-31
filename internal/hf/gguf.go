@@ -22,7 +22,7 @@ type GGUFMeta struct {
 func (c *Client) ReadGGUFMeta(repo, file string) (*GGUFMeta, error) {
 	// Tokenizer arrays can push metadata past 8 MiB; read a generous prefix.
 	const first = 16 << 20
-	path := "/" + repo + "/resolve/main/" + file
+	path := "/" + repo + "/resolve/" + c.revision + "/" + file
 	buf, err := c.GetRange(path, 0, first-1)
 	if err != nil {
 		return nil, err
