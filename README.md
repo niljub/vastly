@@ -111,7 +111,7 @@ Vastly runs one session at a time. Run `vastly ls` to see what is still active
 and `vastly down` to delete it. If a record cannot be cleared, see
 [Recovery and configuration](#recovery-and-configuration).
 
-### Why does `down` say "another vastly command owns this session"?
+### Why does `down` say "foreground lease is not visible"?
 
 While `up` moves to another machine, `down` can be refused for a moment. Try
 again, or press Ctrl-C in the terminal running `up`.
