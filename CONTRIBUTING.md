@@ -12,6 +12,11 @@ Document the command in the README and add a fixture with a local stub client.
 The foreground `vastly up` process owns the SSH tunnel. A connector runs in
 another terminal while that process is alive.
 
+The operating system lock on `session.lock` decides whether a session is active.
+Its content names the last holder for error messages. Never infer liveness from
+a stored PID and never signal one. `down` stops a live session through its stop
+file. The lease journal `state.json` is separate and outlives the process.
+
 ## Local verification
 
 Use a disposable config directory and synthetic provider responses. Keep real
@@ -78,14 +83,19 @@ job checks ancestry, verifies version parity, attests the six archives and
 checksum manifest, and creates a **draft**. Publication is a manual step.
 Before publishing, perform these checks in an isolated environment.
 
-1. Install from the intended public module channel with an empty module cache.
-   Compare `vastly --version` with the exact tag and the downloaded CLI.
-2. Verify the GitHub attestation for the manifest and selected archive with
-   `gh attestation verify FILE --repo niljub/vastly`, then check its SHA-256
-   against the authenticated manifest.
+1. Run `bash .github/scripts/verify-release.sh vX.Y.Z`. It installs the public
+   module with an empty cache, verifies the GitHub attestation of every asset
+   against `release.yml` and the tag, checks the SHA-256 manifest, and compares
+   the versions of the installed and downloaded CLI.
+2. Test the tag as a release candidate first (`v1.0.0-rc.1`). It exercises the
+   attestation step, which cannot run before a tag exists. Module versions are
+   cached publicly, so never move or reuse a tag.
 3. Exercise startup, cancellation, restart, cleanup and configuration migration
    using mock providers on supported native targets. Resolve failures before
    declaring platform support.
 4. Rehearse rollback with a disposable copy of an older configuration. Settle
    or recover any recorded lease before restoring the previous binary and
-   configuration. Never discard an unresolved recovery record.
+   configuration. Never discard an unresolved recovery record. `v1.0.0` has no
+   earlier release to return to. If it must be withdrawn, delete the release but
+   keep the tag, add a `retract` directive in a patch release, and tell users to
+   run `vastly ls` and `vastly down` first.

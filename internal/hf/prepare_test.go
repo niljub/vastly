@@ -29,7 +29,11 @@ func TestPreparePublicPinnedSafetensors(t *testing.T) {
 				}
 				switch r.URL.Path {
 				case "/api/models/" + model.Repo:
-					info := ModelInfo{ID: model.Repo, SHA: sha, Private: test == "private", Gated: test == "gated"}
+					// Hugging Face reports a total above the sum of the shards. This is the
+					// difference observed for Qwen2.5-Coder-7B-Instruct.
+					info := ModelInfo{ID: model.Repo, SHA: sha, Private: test == "private", Gated: test == "gated", Safetensors: &SafetensorsInfo{
+						Parameters: map[string]int64{"BF16": 4_900_000_000}, Total: 4_900_000_000, TotalFileSize: 9_800_000_000 + 27_752,
+					}}
 					if test == "unknown revision" {
 						info.SHA = "main"
 					}

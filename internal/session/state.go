@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/niljub/vastly/internal/config"
 	"github.com/niljub/vastly/internal/vast"
 )
 
 type State struct {
+	Seen       bool    `json:"seen,omitempty"` // Vast has returned this ID with this label
 	Ready      bool    `json:"ready,omitempty"`
 	Account    string  `json:"account,omitempty"`
 	Owner      string  `json:"owner,omitempty"`
@@ -105,7 +107,9 @@ var errBusy = errors.New("another vastly command owns this session")
 
 // Locks are held by an open descriptor and released by the OS on a crash.
 // Never unlink a lock file while another process might have it open.
-func acquire(name string) (func(), error) {
+// The file names the last holder for diagnostics. Only the OS lock decides
+// whether it is still running, and nothing ever signals the recorded PID.
+func acquire(name, command string) (func(), error) {
 	dir, err := config.EnsureDir()
 	if err != nil {
 		return nil, err
@@ -116,9 +120,49 @@ func acquire(name string) (func(), error) {
 	}
 	if err := lockFile(f); err != nil {
 		_ = f.Close()
+		if errors.Is(err, errBusy) {
+			if holder := lockHolder(name); holder != "" {
+				return nil, fmt.Errorf("%w (%s)", err, holder)
+			}
+		}
 		return nil, err
 	}
+	// A failed write only loses the diagnostic, never the lock.
+	if f.Truncate(0) == nil {
+		_, _ = f.WriteAt(fmt.Appendf(nil, "%s pid %d\n", command, os.Getpid()), 0)
+	}
 	return func() { _ = f.Close() }, nil
+}
+
+func lockHolder(name string) string {
+	dir, err := config.Dir()
+	if err != nil {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(dir, name+".lock"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// activeUp reports the foreground session, if one holds the lock.
+func activeUp() (string, bool, error) {
+	dir, err := config.EnsureDir()
+	if err != nil {
+		return "", false, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "session.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { _ = f.Close() }()
+	err = lockFile(f)
+	if err == nil || !errors.Is(err, errBusy) {
+		return "", false, err
+	}
+	holder := lockHolder("session")
+	return holder, strings.HasPrefix(holder, "up "), nil
 }
 
 // Flush and replace in the same directory. Never truncate the last recovery

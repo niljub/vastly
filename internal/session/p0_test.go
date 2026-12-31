@@ -14,6 +14,7 @@ import (
 
 	"github.com/niljub/vastly/internal/catalog"
 	"github.com/niljub/vastly/internal/vast"
+	"github.com/niljub/vastly/internal/vasttest"
 )
 
 func TestInterruptDuringDelayedCreateCleansLabel(t *testing.T) {
@@ -37,14 +38,14 @@ func TestInterruptDuringDelayedCreateCleansLabel(t *testing.T) {
 		<-release
 		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 55})
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		if !destroyed && label != "" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: label, ActualStatus: "loading", DPHTotal: 0.42}}})
+			_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{{ID: 55, Label: label, ActualStatus: "loading", DPHTotal: 0.42}})))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+		_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{})))
 	})
 	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -120,12 +121,12 @@ func TestInterruptDuringReplacementDoesNotLeaveSecondRental(t *testing.T) {
 		<-release
 		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 77})
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		list := []vast.Instance{}
 		if labels[9] != "" && !destroyed[77] {
 			list = append(list, vast.Instance{ID: 77, Label: labels[9], ActualStatus: "loading", DPHTotal: 0.5})
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": list})
+		_, _ = w.Write([]byte(vasttest.Inventory(list)))
 	})
 	mux.HandleFunc("/api/v0/instances/77/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -183,8 +184,8 @@ func TestDownKeepsStateWhenVerificationUnavailable(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"success":false}`))
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: "vastly-test", ActualStatus: "running"}}})
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{{ID: 55, Label: "vastly-test", ActualStatus: "running"}})))
 	})
 	srv := serializedProvider(mux)
 	defer srv.Close()
@@ -209,13 +210,13 @@ func TestVerifyGoneAuthoritativeCases(t *testing.T) {
 		wantErr bool
 	}{
 		{"genuine absent", func(w http.ResponseWriter, r *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+			_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{})))
 		}, false},
-		{"status destroyed", func(w http.ResponseWriter, r *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, ActualStatus: "destroyed"}}})
-		}, false},
+		{"still listed as destroyed", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{{ID: 55, ActualStatus: "destroyed"}})))
+		}, true},
 		{"still present", func(w http.ResponseWriter, r *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, ActualStatus: "running"}}})
+			_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{{ID: 55, ActualStatus: "running"}})))
 		}, true},
 		{"forbidden", func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusForbidden)
@@ -237,7 +238,7 @@ func TestVerifyGoneAuthoritativeCases(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mux := http.NewServeMux()
 			mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
-			mux.HandleFunc("/api/v0/instances/", tc.list)
+			mux.HandleFunc("/api/v1/instances/", tc.list)
 			srv := serializedProvider(mux)
 			defer srv.Close()
 			rt := &Runtime{Vast: vast.New(srv.URL, "k")}
@@ -270,12 +271,12 @@ func TestCreateWithoutIDDoesNotRentReplacement(t *testing.T) {
 		creates[9]++
 		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 99})
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		if label != "" && !destroyed {
-			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: label, ActualStatus: "loading", DPHTotal: 0.42}}})
+			_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{{ID: 55, Label: label, ActualStatus: "loading", DPHTotal: 0.42}})))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+		_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{})))
 	})
 	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -320,12 +321,12 @@ func TestFailedCleanupDoesNotRentReplacement(t *testing.T) {
 		creates[9]++
 		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 99})
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		if label == "" {
-			_, _ = w.Write([]byte(`{"instances":[]}`))
+			_, _ = w.Write([]byte(vasttest.Inventory(`[]`)))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: label, ActualStatus: "exited", DPHTotal: 0.42}}})
+		_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{{ID: 55, Label: label, ActualStatus: "exited", DPHTotal: 0.42}})))
 	})
 	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -375,17 +376,17 @@ func TestStaleInventoryKeepsRecoveryLabel(t *testing.T) {
 	mux.HandleFunc("/api/v0/asks/9/", func(w http.ResponseWriter, r *http.Request) {
 		t.Error("replacement create must not start")
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		if label == "" {
-			_, _ = w.Write([]byte(`{"instances":[]}`))
+			_, _ = w.Write([]byte(vasttest.Inventory(`[]`)))
 			return
 		}
 		lists++
 		if lists == 1 {
-			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+			_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{})))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: label, ActualStatus: "running"}}})
+		_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{{ID: 55, Label: label, ActualStatus: "running"}})))
 	})
 	srv := serializedProvider(mux)
 	defer srv.Close()
@@ -415,13 +416,13 @@ func TestFailedInventoryEnvelopeDoesNotVerifyDeletion(t *testing.T) {
 		label = req.Label
 		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 55})
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		if label == "" {
-			_, _ = w.Write([]byte(`{"instances":[]}`))
+			_, _ = w.Write([]byte(vasttest.Inventory(`[]`)))
 			return
 		}
 		if !deleted {
-			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: label, ActualStatus: "exited", DPHTotal: 0.42}}})
+			_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{{ID: 55, Label: label, ActualStatus: "exited", DPHTotal: 0.42}})))
 			return
 		}
 		_, _ = w.Write([]byte(`{"success":false,"instances":[]}`))
@@ -475,14 +476,14 @@ func TestRestartReconcilesRecordedRental(t *testing.T) {
 				active = &vast.Instance{ID: 448, Label: req.Label, ActualStatus: "exited", DPHTotal: 0.42}
 				_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 448})
 			})
-			mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+			mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 				rows := []vast.Instance{}
 				if active != nil {
 					rows = append(rows, *active)
 				} else if deleted {
 					verified++
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"instances": rows})
+				_, _ = w.Write([]byte(vasttest.Inventory(rows)))
 			})
 			for path, id := range map[string]int64{"/api/v0/instances/447/": 447, "/api/v0/instances/448/": 448} {
 				mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
@@ -529,8 +530,8 @@ func TestRejectedCreateDoesNotDeleteUnrelatedID(t *testing.T) {
 	mux.HandleFunc("/api/v0/asks/7/", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"success":false,"new_contract":999,"msg":"rejected"}`))
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 999, Label: "other", ActualStatus: "running"}}})
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{{ID: 999, Label: "other", ActualStatus: "running"}})))
 	})
 	mux.HandleFunc("/api/v0/instances/999/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -561,8 +562,8 @@ func TestDownWithoutSessionLeavesEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{})))
 	})
 	srv := serializedProvider(mux)
 	defer srv.Close()
@@ -582,10 +583,6 @@ func TestDownWithoutSessionLeavesEnv(t *testing.T) {
 func TestStopRequestFileInterruptsLease(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("VASTLY_CONFIG_DIR", dir)
-	if err := WritePID(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = ClearPID() }()
 	rt := &Runtime{}
 	lease, stop := rt.beginLease()
 	defer stop()
@@ -606,7 +603,7 @@ func TestDownWrongIDLeavesLiveSession(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("VASTLY_CONFIG_DIR", dir)
 	const owner = "local-session"
-	release, err := acquire("session")
+	release, err := acquire("session", "up")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,7 +615,7 @@ func TestDownWrongIDLeavesLiveSession(t *testing.T) {
 		if r.Method == http.MethodDelete {
 			t.Error("wrong id destroyed live rental")
 		}
-		_, _ = w.Write([]byte(`{"instances":[{"id":447,"label":"vastly-live","actual_status":"running"}]}`))
+		_, _ = w.Write([]byte(vasttest.Inventory(`[{"id":447,"label":"vastly-live","actual_status":"running"}]`)))
 	}))
 	defer srv.Close()
 	rt := &Runtime{Vast: vast.New(srv.URL, "k"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
@@ -643,12 +640,12 @@ func TestUpInterruptRemovesManagedEnvKeys(t *testing.T) {
 	}
 	destroyed := false
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		if destroyed {
-			_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+			_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{})))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{{ID: 55, Label: "vastly-live", ActualStatus: "running"}}})
+		_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{{ID: 55, Label: "vastly-live", ActualStatus: "running"}})))
 	})
 	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -694,7 +691,7 @@ func TestUpInterruptKeepsEnvWhenDestroyUnresolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": false, "instances": []vast.Instance{}})
 	})
 	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
@@ -728,7 +725,7 @@ func TestDownReportsSessionStoppedByUp(t *testing.T) {
 	if err := Save(&State{InstanceID: 447, Label: "vastly-live", Owner: owner}); err != nil {
 		t.Fatal(err)
 	}
-	release, err := acquire("session")
+	release, err := acquire("session", "up")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -755,21 +752,21 @@ func TestDownReportsSessionStoppedByUp(t *testing.T) {
 	}()
 	defer func() { <-done }()
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		if r.Method == http.MethodDelete {
 			t.Error("down duplicated foreground cleanup")
 		}
 		if gone {
-			if r.URL.Path != "/api/v0/instances/" {
+			if r.URL.Path != "/api/v1/instances/" {
 				http.NotFound(w, r)
 				return
 			}
-			_, _ = w.Write([]byte(`{"instances":[]}`))
+			_, _ = w.Write([]byte(vasttest.Inventory(`[]`)))
 			return
 		}
-		_, _ = w.Write([]byte(`{"instances":[{"id":447,"label":"vastly-live","actual_status":"running"}]}`))
+		_, _ = w.Write([]byte(vasttest.Inventory(`[{"id":447,"label":"vastly-live","actual_status":"running"}]`)))
 	})
 	srv := serializedProvider(mux)
 	defer srv.Close()
@@ -791,12 +788,12 @@ func TestDownIDDeletesOnlyThatInstance(t *testing.T) {
 	}
 	destroyed := map[int64]bool{}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
 		var list []vast.Instance
 		if !destroyed[447] {
 			list = append(list, vast.Instance{ID: 447, Label: "vastly-old", ActualStatus: "running"})
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": list})
+		_, _ = w.Write([]byte(vasttest.Inventory(list)))
 	})
 	mux.HandleFunc("/api/v0/instances/447/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -829,11 +826,11 @@ func TestPlainDownRefusesTwoMatches(t *testing.T) {
 	}
 	destroyed := 0
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{
 			{ID: 1, Label: "vastly-same", ActualStatus: "running"},
 			{ID: 2, Label: "vastly-same", ActualStatus: "running"},
-		}})
+		})))
 	})
 	mux.HandleFunc("/api/v0/instances/1/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
@@ -871,8 +868,8 @@ func TestCreate429DoesNotRetry(t *testing.T) {
 		creates++
 		_ = json.NewEncoder(w).Encode(vast.CreateResponse{Success: true, NewContract: 99})
 	})
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"instances": []vast.Instance{}})
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(vasttest.Inventory([]vast.Instance{})))
 	})
 	srv := serializedProvider(mux)
 	defer srv.Close()
@@ -904,6 +901,12 @@ func p0Mux(t *testing.T, offers []vast.Offer) *http.ServeMux {
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
 	})
 	return mux
+}
+
+// The list is v1. Detail and DELETE are v0.
+func handleInstances(mux *http.ServeMux, handler http.HandlerFunc) {
+	mux.HandleFunc("/api/v0/instances/", handler)
+	mux.HandleFunc("/api/v1/instances/", handler)
 }
 
 // Keep each synthetic response and its corresponding inventory mutation

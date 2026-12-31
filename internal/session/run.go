@@ -10,11 +10,9 @@ import (
 	"io"
 	"maps"
 	"math"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -28,7 +26,14 @@ import (
 	"github.com/niljub/vastly/internal/sshx"
 	"github.com/niljub/vastly/internal/vast"
 	"github.com/niljub/vastly/internal/vram"
+	"golang.org/x/crypto/ssh"
 )
+
+// The container watchdog allows about 15 minutes without a heartbeat.
+var heartbeatEvery = 30 * time.Second
+
+// How long one host may take to accept SSH after Vast reports it running.
+var sshReadyTimeout = 3 * time.Minute
 
 type Runtime struct {
 	Vast       *vast.Client
@@ -160,15 +165,17 @@ func PrintPrice(w io.Writer, m catalog.Model, est vram.Estimate, pr vast.PriceRa
 		return
 	}
 	fmt.Fprintf(w, "offers:    %d\n", pr.Count)
-	fmt.Fprintf(w, "cheapest:  $%g/hr  ready ~%s%s\n", pr.Cheapest, vast.FormatETA(pr.CheapestETA), dcMark(pr.CheapestOffer))
-	fmt.Fprintf(w, "typical:   $%g/hr  ready ~%s%s\n", pr.Typical, vast.FormatETA(pr.TypicalETA), dcMark(pr.TypicalOffer))
-	fmt.Fprintf(w, "fastest:   $%g/hr  ready ~%s%s\n", pr.Fastest, vast.FormatETA(pr.FastestETA), dcMark(pr.FastestOffer))
+	size := catalog.DownloadBytes(m)
+	fmt.Fprintf(w, "cheapest:  $%g/hr  %s  ready ~%s%s\n", pr.Cheapest, modelTransfer(pr.CheapestOffer, size), vast.FormatETA(pr.CheapestETA), dcMark(pr.CheapestOffer))
+	fmt.Fprintf(w, "typical:   $%g/hr  %s  ready ~%s%s\n", pr.Typical, modelTransfer(pr.TypicalOffer, size), vast.FormatETA(pr.TypicalETA), dcMark(pr.TypicalOffer))
+	fmt.Fprintf(w, "fastest:   $%g/hr  %s  ready ~%s%s\n", pr.Fastest, modelTransfer(pr.FastestOffer, size), vast.FormatETA(pr.FastestETA), dcMark(pr.FastestOffer))
 	if pr.ETALow > 0 && pr.ETAHigh > pr.ETALow {
 		fmt.Fprintf(w, "ready eta: %s-%s (conservative, host-specific)\n", vast.FormatETA(pr.ETALow), vast.FormatETA(pr.ETAHigh))
 	}
 	if pr.ChosenOffer.ID != 0 {
-		fmt.Fprintf(w, "chosen:    offer %d  $%g/hr%s\n", pr.ChosenOffer.ID, pr.ChosenOffer.DPHTotal, dcMark(pr.ChosenOffer))
+		fmt.Fprintf(w, "chosen:    offer %d  $%g/hr  %s%s\n", pr.ChosenOffer.ID, pr.ChosenOffer.DPHTotal, modelTransfer(pr.ChosenOffer, size), dcMark(pr.ChosenOffer))
 	}
+	printTransferNote(w)
 }
 
 func dcMark(o vast.Offer) string {
@@ -206,7 +213,7 @@ func (rt *Runtime) Up(opt UpOptions) error {
 		return errors.New("expected a finite positive max price, valid replacement ID and positive timeout")
 	}
 	if opt.Timeout == 0 {
-		opt.Timeout = 30 * time.Minute
+		opt.Timeout = 45 * time.Minute
 	}
 	if opt.MaxRetries <= 0 {
 		opt.MaxRetries = 3
@@ -226,20 +233,14 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	if !strings.HasSuffix(strings.ToLower(path), ".env") {
 		return errors.New("choose an endpoint file ending in .env")
 	}
-	unlock, err := acquire("session")
+	unlock, err := acquire("session", "up")
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	if upProcessAlive() {
-		return fmt.Errorf("a previous up process may still be active; check vastly status before retrying")
-	}
 	previous, err := rt.recorded()
 	if err != nil {
 		return err
-	}
-	if previous != nil && (opt.ReplaceID == 0 || opt.ReplaceID != previous.InstanceID) {
-		return fmt.Errorf("recorded lease %s (id %d) is unresolved; run vastly status and vastly down before renting again", previous.Label, previous.InstanceID)
 	}
 	if previous == nil && opt.ReplaceID != 0 {
 		return errors.New("replacement ID does not match a recorded lease")
@@ -248,22 +249,22 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	if err != nil {
 		return err
 	}
-	if len(pending.Pending) > 0 {
-		return fmt.Errorf("unresolved cleanup for %v; run vastly down <id> first", pending.Pending)
+	if err := clearStop(); err != nil {
+		return err
+	}
+	defer func() { _ = clearStop() }()
+	lease, stop := rt.beginLease()
+	defer stop()
+	startup, cancel := context.WithTimeout(lease.ctx, opt.Timeout)
+	defer cancel()
+	if err := rt.refuseExisting(startup, previous, pending, opt.ReplaceID); err != nil {
+		return err
 	}
 	if previous == nil {
 		if err := envfile.CheckAvailable(path); err != nil {
 			return err
 		}
 	}
-	if err := WritePID(); err != nil {
-		return err
-	}
-	defer func() { _ = ClearPID() }()
-	lease, stop := rt.beginLease()
-	defer stop()
-	startup, cancel := context.WithTimeout(lease.ctx, opt.Timeout)
-	defer cancel()
 	m, err := hf.Prepare(startup, opt.Model, opt.Backend, opt.Context, opt.DiskGB)
 	if err != nil {
 		return err
@@ -274,6 +275,11 @@ func (rt *Runtime) Up(opt UpOptions) error {
 	}
 	if previous != nil {
 		if err := startup.Err(); err != nil {
+			return err
+		}
+		// From here on this process owns the lease, so down can stop it.
+		previous.Owner = lease.owner
+		if err := Save(previous); err != nil {
 			return err
 		}
 		if err := rt.destroyRecorded(previous); err != nil {
@@ -368,7 +374,7 @@ func (rt *Runtime) upOnce(ctx context.Context, opt UpOptions, lease *activeLease
 	if offer.ID <= 0 || !validRate(offer.DPHTotal) || offer.DPHTotal > opt.MaxPrice {
 		return errors.New("missing or invalid offer quote")
 	}
-	fmt.Fprintf(rt.out(), "offer %d: %dx %s, %d GB disk, quoted $%g/hr%s (transfer may be billed separately)\n", offer.ID, offer.NumGPUs, offer.GPUName, f.DiskGB, offer.DPHTotal, dcMark(offer))
+	fmt.Fprintf(rt.out(), "offer %d: %dx %s, %d GB disk, quoted $%g/hr%s\n  plus transfer, not limited by --max-price: %s, runtime image unknown\n", offer.ID, offer.NumGPUs, offer.GPUName, f.DiskGB, offer.DPHTotal, dcMark(offer), modelTransfer(offer, catalog.DownloadBytes(m)))
 	if deadline, ok := ctx.Deadline(); ok && pr.ETAHigh > time.Until(deadline) {
 		fmt.Fprintln(rt.err(), "warning: estimated startup may exceed the remaining timeout; startup can incur charges")
 	}
@@ -446,6 +452,11 @@ func (rt *Runtime) upOnce(ctx context.Context, opt UpOptions, lease *activeLease
 		_ = SaveHostMeasure(offer.MachineID, offer.HostID, slow.MBps)
 		return rt.retryNextHost(opt, f, offer, err.Error(), slow.MBps)
 	}
+	// This says nothing about the download speed, so no measurement is saved.
+	var unavailable sshUnavailableError
+	if errors.As(err, &unavailable) && ctx.Err() == nil {
+		return rt.retryNextHost(opt, f, offer, err.Error(), 0)
+	}
 	return err
 }
 
@@ -462,8 +473,7 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 	st.SSHHost, st.SSHPort = inst.SSHHost, inst.SSHPort
 	st.DPHTotal = inst.DPHTotal
 	fmt.Fprintf(rt.out(), "actual:    $%g/hr\nssh:       %s:%d\n", st.DPHTotal, inst.SSHHost, inst.SSHPort)
-	deadline, _ := ctx.Deadline()
-	client, err := sshx.WaitSSHContext(ctx, inst.SSHHost, inst.SSHPort, "root", kp.Signer, deadline)
+	client, err := rt.waitSSH(ctx, inst, kp)
 	if err != nil {
 		return err
 	}
@@ -473,15 +483,35 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 		_ = client.Close()
 		return err
 	}
-	defer func() { _ = tunnel.Close() }()
+	conn := &link{tunnel: tunnel}
+	defer func() { _ = conn.tunnel.Close() }()
 	_, port, err := splitHostPort(tunnel.Local)
 	if err != nil {
 		return err
 	}
+	conn.connect = func(ctx context.Context) (*sshx.Tunnel, error) {
+		client, err := sshx.DialContext(ctx, st.SSHHost, st.SSHPort, "root", kp.Signer, 8*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		again, err := sshx.StartTunnel(client, port, st.RemotePort)
+		if err != nil {
+			_ = client.Close()
+			return nil, err
+		}
+		if again.Local != tunnel.Local {
+			_ = again.Close()
+			return nil, fmt.Errorf("local port %d is in use", port)
+		}
+		return again, nil
+	}
 	st.LocalPort = port
 	st.BaseURL = "http://" + tunnel.Local + "/v1"
 	fmt.Fprintln(rt.out(), "waiting for /v1/models ...")
-	if err := rt.waitHealthy(ctx, st, opt, tunnel, stall, offer); err != nil {
+	if err := rt.waitHealthy(ctx, st, opt, conn, stall, offer); err != nil {
+		return err
+	}
+	if err := rt.retry(ctx, func() error { return conn.checkWatchdog(ctx) }); err != nil {
 		return err
 	}
 	if err := ConfirmReadyContext(ctx, st.BaseURL, st.APIKey, st.Model); err != nil {
@@ -506,12 +536,12 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 			fmt.Fprintf(rt.err(), "warning: could not save tool result: %v\n", err)
 		}
 	}
-	select {
-	case <-tunnel.Done():
-		return errors.New("SSH tunnel lost before readiness")
-	default:
-	}
-	if _, err := rt.checkTerms(st); err != nil {
+	if err := rt.retry(ctx, func() error {
+		if _, err := rt.checkTerms(st); err != nil {
+			return err
+		}
+		return conn.beat(ctx)
+	}); err != nil {
 		return err
 	}
 	st.EnvPath = opt.EnvPath
@@ -528,11 +558,6 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 	if err := Save(st); err != nil {
 		return err
 	}
-	select {
-	case <-tunnel.Done():
-		return errors.New("SSH tunnel lost while saving endpoint")
-	default:
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -542,58 +567,41 @@ func (rt *Runtime) serve(ctx, lifetime context.Context, st *State, opt UpOptions
 	if !opt.Hold {
 		return nil
 	}
-	t := time.NewTicker(30 * time.Second)
+	t := time.NewTicker(heartbeatEvery)
 	defer t.Stop()
+	// Stopping also cancels a check in flight and closes its connection. Report
+	// the stop, not the failure it caused.
+	ended := func(err error) error {
+		if lifetime.Err() != nil {
+			return fmt.Errorf("interrupted: %w", lifetime.Err())
+		}
+		return err
+	}
 	for {
 		select {
 		case <-lifetime.Done():
-			return fmt.Errorf("interrupted: %w", lifetime.Err())
-		case <-tunnel.Done():
-			return errors.New("SSH tunnel lost; stopping rental")
+			return ended(nil)
+		case <-conn.tunnel.Done():
 		case <-t.C:
-			if err := checkRunningWithRetry(lifetime, func() error {
-				_, err := sshx.RunContext(lifetime, client, "touch /tmp/vastly-heartbeat", 5*time.Second)
-				return err
-			}, func(error) bool {
-				select {
-				case <-tunnel.Done():
-					return false
-				default:
-					return true
-				}
-			}); err != nil {
-				return fmt.Errorf("heartbeat failed: %w", err)
-			}
-			// Startup may have expired. Use the foreground lifetime to recheck
-			// identity and billing, without letting a hung request starve the watchdog.
+		}
+		// Check identity and billing first. Those end the session at once, even
+		// while SSH is down. Startup may have expired, so use the foreground lifetime.
+		err := rt.retry(lifetime, func() error {
 			checkCtx, cancel := context.WithTimeout(lifetime, 10*time.Second)
+			defer cancel()
 			active := *rt
 			active.Vast = rt.Vast.WithContext(checkCtx)
-			err := checkRunningWithRetry(checkCtx, func() error { _, err := active.checkTerms(st); return err }, transientTerms)
-			cancel()
-			if err != nil {
+			if _, err := active.checkTerms(st); err != nil {
 				return fmt.Errorf("cannot verify running rental: %w", err)
 			}
+			return conn.beat(lifetime)
+		})
+		if err != nil {
+			return ended(err)
 		}
 	}
 }
 
-// Retry once while the lease is live. Ownership and price errors are definitive.
-func checkRunningWithRetry(ctx context.Context, check func() error, retry func(error) bool) error {
-	err := check()
-	if err == nil || !retry(err) {
-		return err
-	}
-	if err := wait(ctx, 250*time.Millisecond); err != nil {
-		return err
-	}
-	return check()
-}
-func transientTerms(err error) bool {
-	var api *vast.HTTPError
-	var network net.Error
-	return (errors.As(err, &api) && api.Status >= 500) || errors.As(err, &network)
-}
 func servedName(m catalog.Model) string {
 	if m.Backend == backend.VLLM {
 		return m.Repo
@@ -625,6 +633,17 @@ func (e pullStallError) Error() string {
 		return "image pull stalled"
 	}
 	return e.Reason
+}
+
+// sshUnavailableError is a host that Vast reports running but that never
+// accepted an SSH connection.
+type sshUnavailableError struct {
+	Limit time.Duration
+	Last  error
+}
+
+func (e sshUnavailableError) Error() string {
+	return fmt.Sprintf("SSH not ready within %s after Vast reported the host running (%v)", e.Limit, e.Last)
 }
 
 func (rt *Runtime) retryNextHost(opt UpOptions, f vast.Filter, offer vast.Offer, reason string, mbps float64) error {
@@ -721,7 +740,13 @@ func (rt *Runtime) checkTerms(st *State) (*vast.Instance, error) {
 		return nil, err
 	}
 	if i.Label != st.Label {
-		return nil, fmt.Errorf("%w: label mismatch for %d", vast.ErrInventory, st.InstanceID)
+		return nil, fmt.Errorf("%w: label mismatch for %d", vast.ErrIdentity, st.InstanceID)
+	}
+	if !st.Seen {
+		st.Seen = true
+		if err := Save(st); err != nil {
+			return nil, err
+		}
 	}
 	if !validRate(i.DPHTotal) || i.DPHTotal > st.Quote {
 		return nil, fmt.Errorf("instance %d returned missing or above-quote rate $%g/hr (agreed $%g/hr)", i.ID, i.DPHTotal, st.Quote)
@@ -751,17 +776,23 @@ func (rt *Runtime) checkInstance(st *State) (*vast.Instance, error) {
 func (rt *Runtime) waitRunning(ctx context.Context, st *State, stall *StallWatch, verbose bool) (*vast.Instance, error) {
 	prog := newProgressPrinter(rt.out())
 	defer prog.done()
+	failing := outage{out: rt.err()}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		inst, err := rt.checkInstance(st)
 		if err != nil {
-			var apiErr *vast.HTTPError
-			if !errors.As(err, &apiErr) || (apiErr.Status != 404 && apiErr.Status < 500) {
-				return nil, err
+			// A new contract may not be visible yet.
+			if !errors.Is(err, vast.ErrNoInstance) {
+				if err := failing.pause(ctx, err); err != nil {
+					return nil, err
+				}
+				continue
 			}
+			failing.over()
 		} else {
+			failing.over()
 			if strings.EqualFold(inst.ActualStatus, "running") {
 				prog.line("image: running", true)
 				return inst, nil
@@ -778,7 +809,54 @@ func (rt *Runtime) waitRunning(ctx context.Context, st *State, stall *StallWatch
 	}
 }
 
-func (rt *Runtime) waitHealthy(ctx context.Context, st *State, opt UpOptions, tunnel *sshx.Tunnel, stall *StallWatch, offer vast.Offer) error {
+// waitSSH gives one host sshReadyTimeout, within the overall startup deadline.
+// Only sshUnavailableError allows another host.
+func (rt *Runtime) waitSSH(ctx context.Context, inst *vast.Instance, kp *sshx.KeyPair) (*ssh.Client, error) {
+	started := time.Now()
+	deadline := started.Add(sshReadyTimeout)
+	overall, bounded := ctx.Deadline()
+	bounded = bounded && !overall.After(deadline)
+	if bounded {
+		deadline = overall
+	}
+	fmt.Fprintf(rt.out(), "waiting for SSH, up to %s ...\n", time.Until(deadline).Round(time.Second))
+	prog := newProgressPrinter(rt.out())
+	defer prog.done()
+	last := errors.New("no answer")
+	client, err := sshx.WaitSSHContext(ctx, inst.SSHHost, inst.SSHPort, "root", kp.Signer, deadline, func(err error) {
+		last = err
+		line := fmt.Sprintf("ssh: not ready after %s: %v", time.Since(started).Truncate(10*time.Second), err)
+		prog.line(line[:min(len(line), 100)], false)
+	})
+	switch {
+	case err == nil:
+		prog.line("ssh: connected", true)
+		return client, nil
+	case errors.Is(ctx.Err(), context.Canceled) || sshx.Definitive(err):
+		return nil, err
+	case errors.Is(err, sshx.ErrAuth):
+		return nil, fmt.Errorf("the host answered but did not accept this computer's SSH key, so no other host is tried; check the SSH keys in your Vast account: %w", err)
+	case bounded || ctx.Err() != nil:
+		return nil, fmt.Errorf("startup timeout reached while waiting for SSH (%v)", last)
+	}
+	rt.showLastLog(ctx, inst.ID)
+	return nil, sshUnavailableError{Limit: sshReadyTimeout, Last: err}
+}
+
+// showLastLog prints the last container log line, which often names the cause.
+func (rt *Runtime) showLastLog(ctx context.Context, id int64) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	logs, err := rt.Vast.WithContext(ctx).FetchLogs(id)
+	logs = strings.TrimSpace(ansiRE.ReplaceAllString(logs, ""))
+	if err != nil || logs == "" {
+		return
+	}
+	line := logs[strings.LastIndexAny(logs, "\r\n")+1:]
+	fmt.Fprintf(rt.err(), "last container log: %s\n", redactSecrets(line))
+}
+
+func (rt *Runtime) waitHealthy(ctx context.Context, st *State, opt UpOptions, conn *link, stall *StallWatch, offer vast.Offer) error {
 	prog := newProgressPrinter(rt.out())
 	defer prog.done()
 	total := catalog.DownloadBytes(opt.Model)
@@ -790,29 +868,31 @@ func (rt *Runtime) waitHealthy(ctx context.Context, st *State, opt UpOptions, tu
 	if maxETA <= 0 {
 		maxETA = 25 * time.Minute
 	}
-	client := tunnel.Client()
+	failing := outage{out: rt.err()}
 	duFailed := false
 	loading := false
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-tunnel.Done():
-			return errors.New("SSH tunnel lost during startup")
 		default:
 		}
 		inst, err := rt.checkInstance(st)
-		if err != nil {
-			return err
+		if err == nil {
+			err = conn.beat(ctx)
 		}
+		if err != nil {
+			if err := failing.pause(ctx, err); err != nil {
+				return err
+			}
+			continue
+		}
+		failing.over()
 		if !strings.EqualFold(inst.ActualStatus, "running") {
 			rt.showPull(prog, inst, opt.Verbose)
 			if stalled, reason := stall.Observe(time.Now(), inst.ActualStatus, inst.StatusMsg); stalled {
 				return pullStallError{Reason: reason}
 			}
-		}
-		if _, err := sshx.RunContext(ctx, client, "touch /tmp/vastly-heartbeat", 5*time.Second); err != nil {
-			return fmt.Errorf("startup heartbeat failed: %w", err)
 		}
 		probeErr := WaitModelsOnceContext(ctx, st.BaseURL, st.APIKey, st.Model)
 		if probeErr == nil && strings.EqualFold(inst.ActualStatus, "running") {
@@ -822,7 +902,7 @@ func (rt *Runtime) waitHealthy(ctx context.Context, st *State, opt UpOptions, tu
 			return ctx.Err()
 		}
 		if !duFailed && total > 0 {
-			n, err := measureDownload(ctx, client)
+			n, err := measureDownload(ctx, conn.tunnel.Client())
 			if err != nil {
 				duFailed = true
 				prog.line("download progress unavailable; waiting for /v1/models", true)
@@ -918,6 +998,13 @@ func (rt *Runtime) Status() error {
 		fmt.Fprintf(rt.out(), "warning: unresolved cleanup %v; check the Vast console\n", journal.Pending)
 	}
 
+	holder, active, err := activeUp()
+	if err != nil {
+		return err
+	}
+	if active {
+		fmt.Fprintf(rt.out(), "active session: %s\n", holder)
+	}
 	n := 0
 	now := time.Now()
 	for _, inst := range list {
@@ -939,7 +1026,7 @@ func (rt *Runtime) Status() error {
 			if st.Quote > 0 {
 				fmt.Fprintf(rt.out(), "  initial quote $%g/hr\n", st.Quote)
 			}
-			if st.Ready && !st.Deleting && upProcessAlive() {
+			if st.Ready && !st.Deleting && active {
 				fmt.Fprintf(rt.out(), "  endpoint %s  model %s\n", st.BaseURL, st.Model)
 			}
 		}
@@ -951,35 +1038,10 @@ func (rt *Runtime) Status() error {
 		fmt.Fprintf(rt.out(), "no vastly instances\n")
 		return nil
 	}
-	if !upProcessAlive() {
+	if !active {
 		fmt.Fprintf(rt.out(), "warning: no running local up process; a vastly instance may be orphaned. Run vastly down.\n")
 	}
 	return nil
-}
-
-func upProcessAlive() bool {
-	path, err := pidPath()
-	if err != nil {
-		return false
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	fields := strings.Fields(string(b))
-	if len(fields) == 0 {
-		return false
-	}
-	pid, _ := strconv.Atoi(fields[0])
-	if len(fields) == 2 {
-		if current := processIdentity(pid); current != "" && current != fields[1] {
-			return false
-		}
-	}
-	if pid <= 0 {
-		return false
-	}
-	return processAlive(pid)
 }
 
 func randomKey() (string, error) {

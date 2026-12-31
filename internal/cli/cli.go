@@ -41,7 +41,7 @@ func newRoot(version string) *cobra.Command {
 		SilenceErrors: true,
 		Version:       version,
 	}
-	root.AddCommand(modelsCmd(), priceCmd(), upCmd(), statusCmd(), downCmd(), gooseCmd(), hostsCmd())
+	root.AddCommand(modelsCmd(), priceCmd(), upCmd(), lsCmd(), statusCmd(), downCmd(), gooseCmd(), hostsCmd())
 	return root
 }
 
@@ -404,12 +404,12 @@ func upCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&yes, "yes", false, "authorize initial and retry offers up to --max-price without prompting")
 	cmd.Flags().StringVar(&envPath, "env-file", "", "write settings to this dotenv file (default: private endpoint.env in the Vastly config directory)")
 	cmd.Flags().Int64Var(&replaceID, "replace-id", 0, "destroy this previously recorded instance after verifying it has no active local session")
-	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "overall startup deadline across all attempts")
+	cmd.Flags().DurationVar(&timeout, "timeout", 45*time.Minute, "overall startup deadline across all attempts")
 	cmd.Flags().IntVar(&disk, "disk", 0, "requested disk size in GB (0 = automatic)")
 	cmd.Flags().Float64Var(&flags.minRealDown, "min-real-down", 30, "minimum measured MB/s for cached hosts and sustained download windows")
 	cmd.Flags().BoolVar(&verbose, "verbose", false, "show raw image-pull and container status output")
-	cmd.Flags().DurationVar(&pullStall, "pull-stall", 7*time.Minute, "switch hosts if image status stops changing for this long")
-	cmd.Flags().DurationVar(&pullTimeout, "pull-timeout", 12*time.Minute, "switch hosts if the image pull lasts longer than this")
+	cmd.Flags().DurationVar(&pullStall, "pull-stall", 15*time.Minute, "switch hosts if image status stops changing for this long")
+	cmd.Flags().DurationVar(&pullTimeout, "pull-timeout", 25*time.Minute, "switch hosts if the image pull lasts longer than this")
 	cmd.Flags().StringVar(&quant, "quant", "", "quant tier when the argument is a repo with several entries")
 	addOfferFlags(cmd, &flags)
 	return cmd
@@ -448,6 +448,21 @@ func hostsCmd() *cobra.Command {
 	return cmd
 }
 
+func lsCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "ls",
+		Short: "List every active Vast.ai instance and whether vastly manages it",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			rt, err := runtime()
+			if err != nil {
+				return err
+			}
+			return rt.List()
+		},
+	}
+}
+
 func statusCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
@@ -464,7 +479,7 @@ func statusCmd() *cobra.Command {
 }
 
 func downCmd() *cobra.Command {
-	var all, yes bool
+	var all, yes, forget bool
 	cmd := &cobra.Command{
 		Use:   "down [id]",
 		Short: "Destroy the current vastly instance (or all with --all)",
@@ -482,6 +497,13 @@ func downCmd() *cobra.Command {
 				}
 				id = n
 			}
+			if forget {
+				if all || yes || id != 0 {
+					return fmt.Errorf("--forget takes no ID and cannot be combined with --all or --yes")
+				}
+				rt.Stdin, rt.Stdout, rt.Stderr = cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()
+				return rt.Forget()
+			}
 			if !yes {
 				rt.ConfirmAll = func(ids []int64) error {
 					fmt.Fprintf(cmd.OutOrStdout(), "destroy all these instances %v? [y/N] ", ids)
@@ -498,6 +520,7 @@ func downCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&yes, "yes", false, "confirm --all without prompting")
 	cmd.Flags().BoolVar(&all, "all", false, "destroy every instance labeled vastly-*")
+	cmd.Flags().BoolVar(&forget, "forget", false, "drop the lease record without destroying anything, after checking the Vast console")
 	return cmd
 }
 

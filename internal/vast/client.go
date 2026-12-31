@@ -9,7 +9,9 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -45,10 +47,17 @@ func (c *Client) redact(msg string) string {
 }
 
 func New(baseURL, apiKey string) *Client {
+	// HTTP/2 keeps reusing a dead connection after a timeout, for example after
+	// a network switch. HTTP/1.1 closes it, so the next request connects again.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = nil // the clone would still offer HTTP/2 to the server
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		APIKey:  apiKey,
 		HTTPClient: &http.Client{
+			Transport:     transport,
 			Timeout:       45 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
@@ -73,10 +82,26 @@ type Offer struct {
 	CPUArch      string  `json:"cpu_arch"`
 	Verification string  `json:"verification"`
 	InetDown     float64 `json:"inet_down"`
-	MachineID    int64   `json:"machine_id"`
-	HostID       int64   `json:"host_id"`
-	HostingType  int     `json:"hosting_type"`
-	Datacenter   bool    `json:"datacenter"`
+
+	InetDownCost *Rate `json:"inet_down_cost"` // $/GB set by the host, nil if not reported
+
+	MachineID   int64 `json:"machine_id"`
+	HostID      int64 `json:"host_id"`
+	HostingType int   `json:"hosting_type"`
+	Datacenter  bool  `json:"datacenter"`
+}
+
+// Rate is a price that is only displayed. A malformed one becomes NaN, so that
+// it reads as unknown without failing the whole search.
+type Rate float64
+
+func (r *Rate) UnmarshalJSON(b []byte) error {
+	var v float64
+	if json.Unmarshal(b, &v) != nil {
+		v = math.NaN()
+	}
+	*r = Rate(v)
+	return nil
 }
 
 func (o Offer) IsDatacenter() bool {
@@ -233,6 +258,13 @@ func IsAmbiguousCreate(err error) bool {
 // silently turn a live contract into a different (zero) contract.
 var ErrInventory = errors.New("invalid instance inventory")
 
+// ErrIdentity is a reply about a different instance than the requested one.
+var ErrIdentity = fmt.Errorf("%w: wrong instance", ErrInventory)
+
+// ErrNoInstance is a successful detail reply without an instance. Vast sends
+// it for destroyed and unknown IDs alike, so it needs corroboration.
+var ErrNoInstance = fmt.Errorf("%w: no instance with this ID", ErrInventory)
+
 func decodeInstances(raw []byte, detail bool) ([]Instance, error) {
 	var wrap struct {
 		Success   json.RawMessage `json:"success"`
@@ -243,6 +275,9 @@ func decodeInstances(raw []byte, detail bool) ([]Instance, error) {
 		return nil, fmt.Errorf("%w: incomplete or failed response", ErrInventory)
 	}
 	data := wrap.Instances
+	if detail && string(data) == "null" {
+		return nil, ErrNoInstance
+	}
 	if detail && data[0] == '{' {
 		data = append(append([]byte{'['}, data...), ']')
 	}
@@ -264,11 +299,11 @@ func decodeInstances(raw []byte, detail bool) ([]Instance, error) {
 			if string(val) != "true" {
 				return nil, ErrInventory
 			}
-		case "next", "next_page", "next_cursor", "next_token", "pagination", "continuation_token":
+		case "next", "next_page", "next_cursor", "pagination", "continuation_token":
 			if string(val) != "null" && string(val) != `""` {
 				return nil, ErrInventory
 			}
-		case "total", "total_count", "total_instances":
+		case "total", "total_count":
 			var count int
 			if json.Unmarshal(val, &count) != nil || count != len(rows) {
 				return nil, ErrInventory
@@ -303,17 +338,75 @@ func (c *Client) GetInstance(id int64) (*Instance, error) {
 		return nil, err
 	}
 	if list[0].ID != id {
-		return nil, fmt.Errorf("%w: requested %d but received %d", ErrInventory, id, list[0].ID)
+		return nil, fmt.Errorf("%w: requested %d but received %d", ErrIdentity, id, list[0].ID)
 	}
 	return &list[0], nil
 }
 
+// ListInstances returns the whole v1 inventory or an error. A short, changing
+// or inconsistent listing is an error, because absence from it proves nothing.
 func (c *Client) ListInstances() ([]Instance, error) {
-	raw, err := c.do(http.MethodGet, "/api/v0/instances/", nil)
-	if err != nil {
-		return nil, err
+	const path = "/api/v1/instances/"
+	list := []Instance{}
+	ids := map[int64]bool{}
+	cursors := map[string]bool{}
+	total, query := -1, ""
+	for {
+		raw, err := c.do(http.MethodGet, path+query, nil)
+		if err != nil {
+			return nil, err
+		}
+		rows, pageTotal, next, err := decodePage(raw)
+		if err != nil {
+			return nil, err
+		}
+		if total >= 0 && pageTotal != total {
+			return nil, fmt.Errorf("%w: total changed from %d to %d between pages", ErrInventory, total, pageTotal)
+		}
+		total = pageTotal
+		for _, inst := range rows {
+			if ids[inst.ID] {
+				return nil, fmt.Errorf("%w: id %d on more than one page", ErrInventory, inst.ID)
+			}
+			ids[inst.ID] = true
+		}
+		list = append(list, rows...)
+		if next == "" {
+			if len(list) != total {
+				return nil, fmt.Errorf("%w: received %d of %d instances", ErrInventory, len(list), total)
+			}
+			return list, nil
+		}
+		if len(rows) == 0 || len(list) >= total || cursors[next] {
+			return nil, fmt.Errorf("%w: pagination does not advance", ErrInventory)
+		}
+		cursors[next] = true
+		query = "?after_token=" + url.QueryEscape(next)
 	}
-	return decodeInstances(raw, false)
+}
+
+// decodePage requires every v1 envelope field. An empty cursor is the last page.
+func decodePage(raw []byte) (rows []Instance, total int, next string, err error) {
+	rows, err = decodeInstances(raw, false)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	var page struct {
+		Success *bool           `json:"success"`
+		Found   *int            `json:"instances_found"` // on this page
+		Total   *int            `json:"total_instances"` // on all pages
+		Next    json.RawMessage `json:"next_token"`
+	}
+	if json.Unmarshal(raw, &page) != nil || page.Success == nil || page.Found == nil || page.Total == nil || len(page.Next) == 0 {
+		return nil, 0, "", fmt.Errorf("%w: incomplete page", ErrInventory)
+	}
+	if *page.Found != len(rows) {
+		return nil, 0, "", fmt.Errorf("%w: page reports %d instances but has %d", ErrInventory, *page.Found, len(rows))
+	}
+	if string(page.Next) != "null" && (json.Unmarshal(page.Next, &next) != nil || next == "") {
+		return nil, 0, "", fmt.Errorf("%w: invalid page cursor", ErrInventory)
+	}
+	return rows, *page.Total, next, nil
 }
 
 func (c *Client) DestroyInstance(id int64) error {
@@ -345,13 +438,14 @@ func (c *Client) DestroyInstance(id int64) error {
 	return nil
 }
 
+// IsGone reports a 404 to a DELETE. Vast also answers an invalid key with 404.
 func IsGone(err error) bool {
 	if err == nil {
 		return false
 	}
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound {
-		return true
+		return !httpErr.auth()
 	}
 	return err.Error() == "vast.ai HTTP 404"
 }
@@ -362,13 +456,20 @@ type HTTPError struct {
 	Code   string // Provider error code. A create reply must also be well formed.
 	Status int
 	Msg    string
+
+	RetryAfter time.Duration
+}
+
+// Vast answers a missing key with 403 and an invalid one with 404.
+func (e *HTTPError) auth() bool {
+	return e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden || (e.Status == http.StatusNotFound && e.Code == "auth_error")
 }
 
 func (e *HTTPError) Error() string {
 	if e == nil {
 		return "vast.ai HTTP error"
 	}
-	if e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden {
+	if e.auth() {
 		if e.Msg != "" {
 			return fmt.Sprintf("vast.ai authentication failed: HTTP %d: %s", e.Status, e.Msg)
 		}
@@ -386,7 +487,7 @@ func IsAuthError(err error) bool {
 	}
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) {
-		return httpErr.Status == http.StatusUnauthorized || httpErr.Status == http.StatusForbidden
+		return httpErr.auth()
 	}
 	return false
 }
@@ -584,7 +685,7 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 	if len(raw) > 8<<20 {
 		return nil, fmt.Errorf("oversized provider response")
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || (method == http.MethodGet && resp.StatusCode != http.StatusOK) {
 		msg := c.redact(vastResponseMsg(raw))
 		if strings.HasPrefix(path, "/api/v0/asks/") {
 			var reply CreateResponse
@@ -600,9 +701,20 @@ func (c *Client) do(method, path string, payload any) ([]byte, error) {
 			Error string `json:"error"`
 		}
 		_ = json.Unmarshal(raw, &info)
-		return nil, &HTTPError{Status: resp.StatusCode, Msg: msg, Code: info.Error}
+		return nil, &HTTPError{Status: resp.StatusCode, Msg: msg, Code: info.Error, RetryAfter: retryAfter(resp.Header.Get("Retry-After"))}
 	}
 	return raw, nil
+}
+
+// retryAfter accepts both standard forms, seconds or a date.
+func retryAfter(value string) time.Duration {
+	if seconds, err := strconv.ParseInt(value, 10, 32); err == nil {
+		return max(0, time.Duration(seconds)*time.Second)
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(0, time.Until(at))
+	}
+	return 0
 }
 
 func LabelFor(id string) string {

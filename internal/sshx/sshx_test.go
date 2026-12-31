@@ -144,7 +144,7 @@ func sshPeer(t *testing.T, pin string) (*ssh.Client, <-chan ssh.NewChannel, func
 			}
 		}
 	}()
-	client, err := WaitSSHContext(context.Background(), "127.0.0.1", ln.Addr().(*net.TCPAddr).Port, "test", nil, time.Now().Add(2*time.Second))
+	client, err := WaitSSHContext(context.Background(), "127.0.0.1", ln.Addr().(*net.TCPAddr).Port, "test", nil, time.Now().Add(2*time.Second), nil)
 	if client != nil {
 		t.Cleanup(func() { _ = client.Close() })
 	}
@@ -153,7 +153,7 @@ func sshPeer(t *testing.T, pin string) (*ssh.Client, <-chan ssh.NewChannel, func
 
 func TestFingerprintMismatch(t *testing.T) {
 	_, _, _, err := sshPeer(t, "SHA256:different")
-	if !errors.Is(err, errHostKey) {
+	if !errors.Is(err, ErrHostKey) {
 		t.Fatalf("want fingerprint rejection, got %v", err)
 	}
 }

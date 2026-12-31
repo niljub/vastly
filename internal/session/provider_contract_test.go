@@ -3,6 +3,7 @@ package session
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/niljub/vastly/internal/catalog"
 	"github.com/niljub/vastly/internal/vast"
+	"github.com/niljub/vastly/internal/vasttest"
 )
 
 const (
@@ -69,15 +71,15 @@ func TestDocumentedCreateReplies(t *testing.T) {
 				second++
 				w.WriteHeader(http.StatusUnauthorized) // Definitive refusal ends the test.
 			})
-			mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+			handleInstances(mux, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodDelete {
 					t.Error("unverified instance deleted")
 				}
-				if r.URL.Path != "/api/v0/instances/" {
+				if r.URL.Path != "/api/v1/instances/" {
 					http.NotFound(w, r)
 					return
 				}
-				_, _ = io.WriteString(w, `{"instances":[]}`)
+				_, _ = io.WriteString(w, vasttest.Inventory(`[]`))
 			})
 			srv := serializedProvider(mux)
 			defer srv.Close()
@@ -103,38 +105,60 @@ func TestDocumentedCreateReplies(t *testing.T) {
 }
 
 // down --all must reach the same guarded recovery as down. Only a lease that
-// was ready or already deleting may be cleared when its instance is gone.
+// was ready, already deleting or listed before may be cleared when its instance is gone.
+// The replies were observed on destroyed contracts. Vast sends no 404 for them,
+// but does for an invalid key.
 func TestDownAllRecoversVanishedLease(t *testing.T) {
+	const gone = vasttest.NoInstance
 	for _, tc := range []struct {
 		name   string
 		state  State
 		detail int
+		reply  string
 		clear  bool
 	}{
-		{"ready", State{InstanceID: 55, Ready: true}, 404, true},
-		{"deletion pending", State{InstanceID: 55, Deleting: true}, 404, true},
-		{"detail unavailable", State{InstanceID: 55, Ready: true}, 502, false},
-		{"never ready", State{InstanceID: 55}, 404, false},
-		{"label only", State{Ready: true}, 404, false},
+		{"ready", State{InstanceID: 55, Ready: true}, 200, gone, true},
+		{"deletion pending", State{InstanceID: 55, Deleting: true}, 200, gone, true},
+		{"detail unavailable", State{InstanceID: 55, Ready: true}, 502, gone, false},
+		{"invalid key", State{InstanceID: 55, Ready: true}, 404, vasttest.InvalidKey, false},
+		{"no key", State{InstanceID: 55, Ready: true}, 403, vasttest.LoginRequired, false},
+		{"unauthorized", State{InstanceID: 55, Ready: true}, 401, gone, false},
+		{"rate limited", State{InstanceID: 55, Ready: true}, 429, gone, false},
+		{"not exactly 200", State{InstanceID: 55, Ready: true}, 203, gone, false},
+		{"malformed", State{InstanceID: 55, Ready: true}, 200, `{"instances": null`, false},
+		{"unexplained 404", State{InstanceID: 55, Ready: true}, 404, "", false},
+		{"failed envelope", State{InstanceID: 55, Ready: true}, 200, `{"success":false,"instances":null}`, false},
+		{"missing field", State{InstanceID: 55, Ready: true}, 200, `{"success":true}`, false},
+		{"empty list", State{InstanceID: 55, Ready: true}, 200, `{"instances":[]}`, false},
+		{"crashed before ready", State{InstanceID: 55, Seen: true}, 200, gone, true},
+		{"never listed", State{InstanceID: 55}, 200, gone, false},
+		{"no recorded account", State{InstanceID: 55, Ready: true, Account: "none"}, 200, gone, false},
+		{"label only", State{Ready: true, Seen: true}, 200, gone, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("VASTLY_CONFIG_DIR", t.TempDir())
 			mux := http.NewServeMux()
-			mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+			handleInstances(mux, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet {
 					t.Error("write sent for an invisible instance")
 				}
-				if r.URL.Path != "/api/v0/instances/" {
+				if r.URL.Path != "/api/v1/instances/" {
 					w.WriteHeader(tc.detail)
+					_, _ = io.WriteString(w, tc.reply)
 					return
 				}
-				_, _ = io.WriteString(w, `{"instances":[{"id":9,"label":"unrelated","actual_status":"running"}]}`)
+				_, _ = io.WriteString(w, vasttest.Inventory(`[{"id":9,"label":"unrelated","actual_status":"running"}]`))
 			})
 			srv := serializedProvider(mux)
 			defer srv.Close()
 			rt := &Runtime{Vast: vast.New(srv.URL, "fixture-key"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
 			st := tc.state
-			st.Label, st.Account = "vastly-old", rt.account()
+			st.Label = "vastly-old"
+			if st.Account == "none" { // written before accounts were recorded
+				st.Account = ""
+			} else {
+				st.Account = rt.account()
+			}
 			if err := Save(&st); err != nil {
 				t.Fatal(err)
 			}
@@ -170,7 +194,7 @@ func TestDamagedRecoveryFilesStopEverySideEffect(t *testing.T) {
 				if r.Method != http.MethodGet {
 					t.Errorf("sent %s %s", r.Method, r.URL.Path)
 				}
-				_, _ = io.WriteString(w, `{"instances":[{"id":55,"label":"`+label+`","actual_status":"running"}]}`)
+				_, _ = io.WriteString(w, vasttest.Inventory(`[{"id":55,"label":"`+label+`","actual_status":"running"}]`))
 			}))
 			defer srv.Close()
 			rt := &Runtime{Vast: vast.New(srv.URL, "fixture-key"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
@@ -198,7 +222,7 @@ func TestDownAllAttemptsAndRecordsEachTarget(t *testing.T) {
 	rows := map[string]string{"11": "vastly-a", "12": "vastly-b", "13": "vastly-c", "14": "unrelated"}
 	var deletes []string
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
+	handleInstances(mux, func(w http.ResponseWriter, r *http.Request) {
 		id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v0/instances/"), "/")
 		if r.Method == http.MethodDelete {
 			deletes = append(deletes, id)
@@ -214,7 +238,7 @@ func TestDownAllAttemptsAndRecordsEachTarget(t *testing.T) {
 		for id, label := range rows {
 			list = append(list, `{"id":`+id+`,"label":"`+label+`","actual_status":"running"}`)
 		}
-		_, _ = io.WriteString(w, `{"instances":[`+strings.Join(list, ",")+`]}`)
+		_, _ = io.WriteString(w, vasttest.Inventory(`[`+strings.Join(list, ",")+`]`))
 	})
 	srv := serializedProvider(mux)
 	defer srv.Close()
@@ -250,12 +274,12 @@ func TestMalformedSSHEndpointIsCleanedUp(t *testing.T) {
 				label = req.Label
 				_, _ = io.WriteString(w, `{"success":true,"new_contract":55}`)
 			})
-			mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, _ *http.Request) {
+			mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, _ *http.Request) {
 				list := ""
 				if deletes == 0 {
 					list = row()
 				}
-				_, _ = io.WriteString(w, `{"instances":[`+list+`]}`)
+				_, _ = io.WriteString(w, vasttest.Inventory(`[`+list+`]`))
 			})
 			mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodDelete {
@@ -277,5 +301,167 @@ func TestMalformedSSHEndpointIsCleanedUp(t *testing.T) {
 				t.Fatalf("creates=%d deletes=%d lease=%+v env=%v err=%v\n%s", creates, deletes, st, statErr, err, out.String())
 			}
 		})
+	}
+}
+
+// A new contract may not be visible yet. Startup keeps polling through that.
+func TestUpPollsUntilContractIsVisible(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VASTLY_CONFIG_DIR", dir)
+	label, polls, deleted := "", 0, false
+	mux := p0Mux(t, []vast.Offer{p0Offer(7, 0.42)})
+	mux.HandleFunc("/api/v0/asks/7/", func(w http.ResponseWriter, r *http.Request) {
+		var req vast.CreateRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		label = req.Label
+		_, _ = io.WriteString(w, `{"success":true,"new_contract":55}`)
+	})
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, _ *http.Request) {
+		if label == "" || deleted {
+			_, _ = io.WriteString(w, vasttest.Inventory(`[]`))
+			return
+		}
+		_, _ = io.WriteString(w, vasttest.Inventory([]vast.Instance{{ID: 55, Label: label, ActualStatus: "exited"}}))
+	})
+	mux.HandleFunc("/api/v0/instances/55/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deleted = true
+			_, _ = io.WriteString(w, `{"success":true}`)
+			return
+		}
+		if polls++; polls == 1 {
+			_, _ = io.WriteString(w, vasttest.NoInstance)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"instances":{"id":55,"label":%q,"actual_status":"exited","dph_total":0.42}}`, label)
+	})
+	srv := serializedProvider(mux)
+	defer srv.Close()
+	rt := &Runtime{Vast: vast.New(srv.URL, "fixture-key"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+	err := rt.Up(upOptions(dir))
+	if err == nil || !strings.Contains(err.Error(), "entered status exited") || polls != 2 || !deleted {
+		t.Fatalf("polls=%d deleted=%t err=%v", polls, deleted, err)
+	}
+}
+
+// Until absence is proven, neither down nor up may drop the record or rent.
+func TestUnresolvedRecoveryNeverRentsAgain(t *testing.T) {
+	const other = `{"id":9,"label":"unrelated","actual_status":"running"}`
+	gone := func(string, int) (int, string) { return 200, vasttest.NoInstance }
+	list := func(reply string) func(string, int) (int, string) {
+		return func(string, int) (int, string) { return 200, reply }
+	}
+	for _, tc := range []struct {
+		name         string
+		list, detail func(cursor string, call int) (int, string)
+	}{
+		{"invalid key", func(string, int) (int, string) { return 404, vasttest.InvalidKey }, gone},
+		{"no key", func(string, int) (int, string) { return 403, vasttest.LoginRequired }, gone},
+		{"invalid key on detail only", list(vasttest.EmptyInventory), func(string, int) (int, string) { return 404, vasttest.InvalidKey }},
+		{"key revoked after detail", func(_ string, call int) (int, string) {
+			if call == 1 {
+				return 200, vasttest.EmptyInventory
+			}
+			return 404, vasttest.InvalidKey
+		}, gone},
+		{"rate limited", func(string, int) (int, string) {
+			return 429, `{"detail":"API requests too frequent endpoint threshold=1.0"}`
+		}, gone},
+		{"instance on a later page", func(cursor string, _ int) (int, string) {
+			if cursor == "" {
+				return 200, vasttest.Page("["+other+"]", 2, "p2")
+			}
+			return 200, vasttest.Page(`[{"id":55,"label":"renamed","actual_status":"running"}]`, 2, "")
+		}, gone},
+		{"label on another ID", list(vasttest.Inventory(`[{"id":56,"label":"vastly-old","actual_status":"running"}]`)), gone},
+		{"label appears on another ID", func(_ string, call int) (int, string) {
+			if call == 1 {
+				return 200, vasttest.EmptyInventory
+			}
+			return 200, vasttest.Inventory(`[{"id":56,"label":"vastly-old","actual_status":"running"}]`)
+		}, gone},
+		{"page missing", list(vasttest.Page("["+other+"]", 2, "")), gone},
+		{"repeated cursor", list(vasttest.Page("["+other+"]", 9, "p2")), gone},
+		{"second inventory incomplete", func(_ string, call int) (int, string) {
+			if call < 3 {
+				return 200, vasttest.EmptyInventory
+			}
+			return 200, vasttest.Page("[]", 1, "")
+		}, gone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("VASTLY_CONFIG_DIR", dir)
+			creates, lists := 0, 0
+			mux := p0Mux(t, []vast.Offer{p0Offer(7, 0.42)})
+			mux.HandleFunc("/api/v0/asks/", func(http.ResponseWriter, *http.Request) { creates++ })
+			handleInstances(mux, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Errorf("sent %s %s", r.Method, r.URL)
+				}
+				reply := tc.detail
+				if r.URL.Path == "/api/v1/instances/" {
+					lists++
+					reply = tc.list
+				}
+				status, body := reply(r.URL.Query().Get("after_token"), lists)
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, body)
+			})
+			srv := serializedProvider(mux)
+			defer srv.Close()
+			rt := &Runtime{Vast: vast.New(srv.URL, "fixture-key"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+			if err := Save(&State{InstanceID: 55, Label: "vastly-old", Account: rt.account(), Seen: true}); err != nil {
+				t.Fatal(err)
+			}
+			replace := upOptions(dir)
+			replace.ReplaceID = 55
+			for name, run := range map[string]func() error{
+				"down":            func() error { return rt.Down(false) },
+				"down --all":      func() error { return rt.Down(true) },
+				"up":              func() error { return rt.Up(upOptions(dir)) },
+				"up --replace-id": func() error { return rt.Up(replace) },
+				"up with a new key": func() error {
+					changed := *rt
+					changed.Vast = vast.New(srv.URL, "other-key")
+					return changed.Up(upOptions(dir))
+				},
+			} {
+				lists = 0
+				err := run()
+				st, loadErr := Load()
+				if err == nil || creates != 0 || loadErr != nil || st == nil || st.InstanceID != 55 {
+					t.Fatalf("%s: creates=%d lease=%+v (%v) err=%v", name, creates, st, loadErr, err)
+				}
+			}
+		})
+	}
+}
+
+// Valid empty replies between two failures end the first outage.
+func TestOutageEndsWhenVastAnswers(t *testing.T) {
+	old := transientGrace
+	transientGrace = time.Second
+	defer func() { transientGrace = old }()
+	polls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			return
+		}
+		switch polls++; polls {
+		case 1, 3:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 2:
+			_, _ = io.WriteString(w, vasttest.NoInstance)
+		default:
+			_, _ = io.WriteString(w, `{"instances":{"id":55,"label":"vastly-new","actual_status":"exited","dph_total":0.42}}`)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("VASTLY_CONFIG_DIR", t.TempDir())
+	rt := &Runtime{Vast: vast.New(srv.URL, "fixture-key"), Stdout: ioDiscard{}, Stderr: ioDiscard{}}
+	_, err := rt.waitRunning(t.Context(), &State{InstanceID: 55, Label: "vastly-new", Quote: 0.42}, nil, false)
+	if err == nil || !strings.Contains(err.Error(), "entered status exited") || polls != 4 {
+		t.Fatalf("polls=%d err=%v", polls, err)
 	}
 }

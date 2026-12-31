@@ -16,6 +16,7 @@ import (
 
 	"github.com/niljub/vastly/internal/catalog"
 	"github.com/niljub/vastly/internal/vast"
+	"github.com/niljub/vastly/internal/vasttest"
 )
 
 func TestFallbackConsentAndPriceCap(t *testing.T) {
@@ -46,6 +47,9 @@ func TestFallbackConsentAndPriceCap(t *testing.T) {
 				// Stop at the paid request boundary with a definitive refusal.
 				w.WriteHeader(http.StatusUnauthorized)
 				_, _ = w.Write([]byte(`{"msg":"synthetic refusal"}`))
+			})
+			mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(vasttest.Inventory(`[]`)))
 			})
 			srv := serializedProvider(mux)
 			defer srv.Close()
@@ -116,19 +120,24 @@ func TestStartupRejectsUnapprovedRateOrIdentity(t *testing.T) {
 					ID: tc.id, Label: shown, DPHTotal: tc.rate, ActualStatus: tc.status, SSHHost: "127.0.0.1", SSHPort: port,
 				}})
 			})
-			mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/api/v0/instances/" {
+			mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/instances/" {
 					t.Errorf("unexpected target %s", r.URL.Path)
 					http.NotFound(w, r)
 					return
 				}
+				if label == "" {
+					_, _ = w.Write([]byte(vasttest.Inventory(`[]`)))
+					return
+				}
+				// Another managed instance appears after the check before rental.
 				rows := []vast.Instance{{ID: 77, Label: "vastly-unrelated", DPHTotal: .20, ActualStatus: "running"}}
 				if deletes.Load() == 0 {
 					rows = append(rows, vast.Instance{ID: 55, Label: label, DPHTotal: tc.rate, ActualStatus: tc.status})
 				} else {
 					verified.Add(1)
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"instances": rows})
+				_, _ = w.Write([]byte(vasttest.Inventory(rows)))
 			})
 			srv := serializedProvider(mux)
 			defer srv.Close()
@@ -163,8 +172,9 @@ func TestStartupRejectsUnapprovedRateOrIdentity(t *testing.T) {
 func TestStatusReportsActualAndOriginalQuote(t *testing.T) {
 	t.Setenv("VASTLY_CONFIG_DIR", t.TempDir())
 	mux := p0Mux(t, nil)
-	mux.HandleFunc("/api/v0/instances/", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"instances":[{"id":55,"label":"vastly-owned","actual_status":"running","dph_total":1.27,"start_date":%d}]}`, time.Now().Add(-time.Hour).Unix())
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, r *http.Request) {
+		row := fmt.Sprintf(`{"id":55,"label":"vastly-owned","actual_status":"running","dph_total":1.27,"start_date":%d}`, time.Now().Add(-time.Hour).Unix())
+		_, _ = w.Write([]byte(vasttest.Inventory("[" + row + "]")))
 	})
 	srv := serializedProvider(mux)
 	defer srv.Close()

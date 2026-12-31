@@ -14,6 +14,7 @@ import (
 
 	"github.com/niljub/vastly/internal/catalog"
 	"github.com/niljub/vastly/internal/vast"
+	"github.com/niljub/vastly/internal/vasttest"
 	"github.com/spf13/cobra"
 )
 
@@ -95,6 +96,9 @@ func TestPriceDryRunWithMocks(t *testing.T) {
 			{ID: 1, GPUName: "L40S", GPURAM: 49152, GPUTotalRAM: 49152, GPUMemBW: 864, NumGPUs: 1, DPHTotal: 0.55, DLPerf: 35, DiskSpace: 200, CUDAMaxGood: 12.9, ComputeCap: 890, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 800, Rentable: true},
 			{ID: 2, GPUName: "A100", GPURAM: 81920, GPUTotalRAM: 81920, GPUMemBW: 1555, NumGPUs: 1, DPHTotal: 0.95, DLPerf: 80, DiskSpace: 200, CUDAMaxGood: 12.9, ComputeCap: 800, CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 1500, Rentable: true},
 		}})
+	})
+	mux.HandleFunc("/api/v1/instances/", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(vasttest.Inventory(`[]`)))
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -364,5 +368,17 @@ func TestGooseEnvDropsProviderCredentials(t *testing.T) {
 	}
 	if got := strings.Join(gooseEnv(parent), "\n"); got != strings.Join(keep, "\n") {
 		t.Fatalf("child environment: %s", got)
+	}
+}
+
+func TestForgetStandsAlone(t *testing.T) {
+	t.Setenv("VASTLY_CONFIG_DIR", t.TempDir())
+	t.Setenv("VAST_API_KEY", "test-key")
+	for _, args := range [][]string{{"55"}, {"--all"}, {"--yes"}} {
+		root := newRoot("test")
+		root.SetArgs(append([]string{"down", "--forget"}, args...))
+		if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "--forget") {
+			t.Errorf("%v: %v", args, err)
+		}
 	}
 }

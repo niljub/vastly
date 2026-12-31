@@ -20,7 +20,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/niljub/vastly/internal/mockssh"
 	"github.com/niljub/vastly/internal/vast"
+	"github.com/niljub/vastly/internal/vasttest"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -40,7 +42,7 @@ func TestCLISilentHandshakeCleanup(t *testing.T) {
 	if packaged := os.Getenv("VASTLY_TEST_PACKAGED_CLI"); packaged != "" {
 		binary = packaged
 	}
-	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages", "hangup"} {
+	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages", "hangup", "crash", "ready", "ready-crash", "vanished", "invalid-key"} {
 		t.Run(stage, func(t *testing.T) { interruptSSH(t, binary, stage) })
 	}
 }
@@ -102,17 +104,40 @@ func interruptSSH(t *testing.T, binary, stage string) {
 	}()
 
 	const repo = "Qwen/Qwen2.5-Coder-7B-Instruct"
+	sshPort, fingerprint := ln.Addr().(*net.TCPAddr).Port, ssh.FingerprintSHA256(signer.PublicKey())
+	if strings.HasPrefix(stage, "ready") {
+		model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				_, _ = fmt.Fprintf(w, `{"data":[{"id":%q}]}`, repo)
+				return
+			}
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"pong"}}]}`)
+		}))
+		defer model.Close()
+		host, err := mockssh.Start(strings.TrimPrefix(model.URL, "http://"), func(string) int { return 0 })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer host.Close()
+		sshPort, fingerprint = host.Port, host.Fingerprint
+	}
 	const sha = "0123456789abcdef0123456789abcdef01234567"
 	const size = 15231299616
 	var mu sync.Mutex
 	var creates, deletes, verified int
 	var active *vast.Instance
+	var badKey bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		enc := json.NewEncoder(w)
-		if !strings.HasPrefix(r.URL.Path, "/api/v0/") && r.Header.Get("Authorization") != "" {
+		if !strings.HasPrefix(r.URL.Path, "/api/v0/") && !strings.HasPrefix(r.URL.Path, "/api/v1/") && r.Header.Get("Authorization") != "" {
 			t.Error("public model request unexpectedly included credentials")
+		}
+		if badKey && strings.HasPrefix(r.URL.Path, "/api/v") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, vasttest.InvalidKey)
+			return
 		}
 		switch r.URL.Path {
 		case "/api/models/" + repo:
@@ -139,7 +164,7 @@ func interruptSSH(t *testing.T, binary, stage string) {
 			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Label == "" || strings.Contains(req.Onstart, "synthetic-hf") || req.Env["HF_TOKEN"] != "" || req.Env["HUGGING_FACE_HUB_TOKEN"] != "" {
 				t.Error("invalid public model launch")
 			}
-			active = &vast.Instance{ID: 55, Label: req.Label, ActualStatus: "running", DPHTotal: 0.42, SSHHost: "127.0.0.1", SSHPort: ln.Addr().(*net.TCPAddr).Port}
+			active = &vast.Instance{ID: 55, Label: req.Label, ActualStatus: "running", DPHTotal: 0.42, SSHHost: "127.0.0.1", SSHPort: sshPort}
 			if stage == "accepted-409" {
 				w.WriteHeader(409)
 				_, _ = io.WriteString(w, `{"msg":"offer unavailable"}`)
@@ -156,18 +181,18 @@ func interruptSSH(t *testing.T, binary, stage string) {
 				return
 			}
 			_, _ = io.WriteString(w, `{"success":true,"new_contract":55}`)
-		case "/api/v0/instances/":
+		case "/api/v1/instances/":
 			if stage == "partial-pages" && deletes > 0 {
-				_, _ = io.WriteString(w, `{"instances":[],"has_more":true}`)
+				_, _ = io.WriteString(w, vasttest.Page("[]", 1, "next"))
 				return
 			}
 			rows := []vast.Instance{}
 			if active != nil {
 				rows = append(rows, *active)
-			} else if deletes > 0 {
+			} else if creates > 0 {
 				verified++
 			}
-			_ = enc.Encode(map[string]any{"success": true, "instances": rows})
+			_, _ = io.WriteString(w, vasttest.Inventory(rows))
 		case "/api/v0/instances/55/":
 			if r.Method == http.MethodDelete {
 				deletes++
@@ -176,7 +201,7 @@ func interruptSSH(t *testing.T, binary, stage string) {
 				}
 				_, _ = io.WriteString(w, `{"success":true}`)
 			} else if active == nil {
-				http.NotFound(w, r)
+				_, _ = io.WriteString(w, vasttest.NoInstance)
 			} else {
 				_ = enc.Encode(map[string]any{"success": true, "instances": active})
 			}
@@ -199,7 +224,7 @@ func interruptSSH(t *testing.T, binary, stage string) {
 	command := func(args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, binary, args...)
 		cmd.Dir = dir
-		cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "VASTLY_CONFIG_DIR=" + cfg, "VASTLY_VAST_URL=" + srv.URL, "VASTLY_HF_URL=" + srv.URL, "VAST_API_KEY=synthetic-vast", "HF_TOKEN=synthetic-hf", "VASTLY_SSH_HOST_FINGERPRINT=" + ssh.FingerprintSHA256(signer.PublicKey())}
+		cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "VASTLY_CONFIG_DIR=" + cfg, "VASTLY_VAST_URL=" + srv.URL, "VASTLY_HF_URL=" + srv.URL, "VAST_API_KEY=synthetic-vast", "HF_TOKEN=synthetic-hf", "VASTLY_SSH_HOST_FINGERPRINT=" + fingerprint}
 		return cmd
 	}
 	up := command("up", "qwen2.5-coder-7b", "--yes", "--timeout", "1m")
@@ -258,12 +283,135 @@ func interruptSSH(t *testing.T, binary, stage string) {
 		cancel()
 		<-done
 	}()
+	state := filepath.Join(cfg, "state.json")
+	if strings.HasPrefix(stage, "ready") {
+		go func() {
+			for ctx.Err() == nil {
+				if b, err := os.ReadFile(state); err == nil && strings.Contains(string(b), `"ready": true`) {
+					close(connected)
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+	}
 	select {
 	case err := <-done:
 		t.Fatalf("exited before handshake: %v\n%s", err, output.String())
 	case <-connected:
 	case <-ctx.Done():
 		t.Fatal("no SSH connection")
+	}
+	run := func(want string, fails bool, args ...string) {
+		t.Helper()
+		out, err := command(args...).CombinedOutput()
+		if (err != nil) != fails || ctx.Err() != nil || !strings.Contains(string(out), want) {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+	}
+	second := []string{"up", "qwen2.5-coder-7b", "--yes"}
+	if strings.HasPrefix(stage, "ready") {
+		// A served endpoint must be withdrawn with its rental, whether the
+		// owner cleans up itself or is killed and recovered later.
+		endpoint := filepath.Join(cfg, "endpoint.env")
+		if b, err := os.ReadFile(endpoint); err != nil || !strings.Contains(string(b), "OPENAI_BASE_URL=") {
+			t.Fatalf("missing endpoint: %v", err)
+		}
+		switch {
+		case stage == "ready-crash":
+			if err := up.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			<-done
+			run("no active session", true, "goose")
+			run("may be orphaned", false, "status")
+			run("yes (recorded lease)", true, second...)
+			run("destroyed 55", false, "down")
+		case runtime.GOOS == "windows":
+			run("instance 55 destroyed", false, "down")
+			<-done
+		default:
+			if err := up.Process.Signal(os.Interrupt); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err == nil {
+				t.Fatal("interrupted session reported success")
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		b, _ := os.ReadFile(endpoint)
+		_, stateErr := os.Stat(state)
+		if creates != 1 || deletes != 1 || active != nil || verified < 2 || !os.IsNotExist(stateErr) || strings.Contains(string(b), "OPENAI_") {
+			t.Fatalf("creates=%d deletes=%d active=%t lease=%v endpoint=%q", creates, deletes, active != nil, stateErr, b)
+		}
+		return
+	}
+	if stage == "vanished" || stage == "invalid-key" {
+		// The instance disappears after a hard kill. An invalid key must leave
+		// the record in place. The real replies for a deleted ID clear it.
+		if err := up.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		mu.Lock()
+		active, badKey = nil, stage == "invalid-key"
+		mu.Unlock()
+		if stage == "invalid-key" {
+			run("authentication failed", true, "ls")
+			run("authentication failed", true, "down")
+			run("authentication failed", true, "down", "--all", "--yes")
+			run("nothing was rented", true, second...)
+		} else {
+			run("is unresolved", true, second...)
+			run("destroyed 55", false, "down")
+			run("no active instances", false, "ls")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		_, stateErr := os.Stat(state)
+		if creates != 1 || deletes != 0 || os.IsNotExist(stateErr) != (stage == "vanished") || (stage == "vanished" && verified < 3) {
+			t.Fatalf("creates=%d deletes=%d verified=%d lease=%v", creates, deletes, verified, stateErr)
+		}
+		return
+	}
+	if stage == "crash" {
+		// A second up must not rent or disturb the owner. After a hard kill the
+		// OS releases the lock, and only an explicit down may delete the rental.
+		holder := fmt.Sprintf("up pid %d", up.Process.Pid)
+		run(holder, true, second...)
+		run(holder, false, "status")
+		if err := up.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		saved, err := os.ReadFile(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		run("yes (recorded lease)", true, second...)
+		run("0.42", false, "ls")
+		// Losing the journal must not allow a duplicate either.
+		if err := os.Remove(state); err != nil {
+			t.Fatal(err)
+		}
+		run("1 managed instance(s) already exist", true, second...)
+		if err := os.WriteFile(state, saved, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		if creates != 1 || deletes != 0 || active == nil {
+			t.Errorf("before down: creates=%d deletes=%d", creates, deletes)
+		}
+		mu.Unlock()
+		run("destroyed 55", false, "down")
+		run("no active instances", false, "ls")
+		mu.Lock()
+		defer mu.Unlock()
+		if creates != 1 || deletes != 1 || active != nil || verified < 2 {
+			t.Fatalf("after down: creates=%d deletes=%d", creates, deletes)
+		}
+		return
 	}
 	// Another application owns these values. A failed startup did not write
 	// them and must leave them intact even when the rental is gone.

@@ -173,9 +173,8 @@ func (s *Snapshot) Resolve(m catalog.Model, contextLength, diskGB int) (catalog.
 				return m, fmt.Errorf("negative parameter count")
 			}
 			m.ParamCount = max(m.ParamCount, params)
-			if s.Info.Safetensors.TotalFileSize < 0 || s.Info.Safetensors.TotalFileSize > m.FileBytes {
-				return m, fmt.Errorf("incomplete safetensors file sizes")
-			}
+			// TotalFileSize is not compared. Hugging Face reports slightly more than
+			// the shards hold. The index and each exact file length are checked instead.
 		}
 		if err := s.checkIndex(m); err != nil {
 			return m, err

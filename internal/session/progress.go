@@ -449,8 +449,8 @@ func (s *SpeedTracker) Decision(now time.Time, minMBps float64, maxETA time.Dura
 }
 
 const (
-	defaultPullStall   = 7 * time.Minute
-	defaultPullTimeout = 12 * time.Minute
+	defaultPullStall   = 15 * time.Minute
+	defaultPullTimeout = 25 * time.Minute
 )
 
 // StallWatch detects a stuck image pull: either the status text stops changing

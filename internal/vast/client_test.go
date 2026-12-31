@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/niljub/vastly/internal/vasttest"
 )
 
 func TestSearchCreateDestroy(t *testing.T) {
@@ -95,7 +97,7 @@ func TestCreateHTTPErrorIncludesBodyNotKey(t *testing.T) {
 
 func TestListInstancesRejectsFailedEnvelope(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"success":false,"instances":[]}`))
+		_, _ = w.Write([]byte(strings.Replace(vasttest.EmptyInventory, "true", "false", 1)))
 	}))
 	defer srv.Close()
 	_, err := New(srv.URL, "k").ListInstances()

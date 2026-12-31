@@ -75,7 +75,7 @@ jobs:
           ./vastly.exe models
           go test -count=1 ./cmd/vastly
           go test -count=1 ./internal/envfile -run '^TestOwned'
-          go test -count=1 ./internal/session -run '^Test(StopRequestFileInterruptsLease|DownWithoutSessionLeavesEnv|PlainDownRefusesTwoMatches)$'
+          go test -count=1 ./internal/session -run '^Test(StopRequestFileInterruptsLease|DownWithoutSessionLeavesEnv|PlainDownRefusesTwoMatches|ConcurrentUpRentsOnce|StalePIDFilesAreOnlyDiagnostic|LockRecordsHolder|LiveSession.*|WarmupFailureNeverPublishesEndpoint)$'
 
   runtime-images:
     runs-on: ubuntu-24.04
@@ -100,3 +100,9 @@ jobs:
         run: |
           source .github/scripts/setup-goreleaser.sh
           bash .github/scripts/check-packages.sh
+      - name: Package a final version on the commit of its release candidate
+        run: |
+          source .github/scripts/setup-goreleaser.sh
+          git tag v0.0.0-rc.1
+          git tag v0.0.0
+          bash .github/scripts/check-packages.sh v0.0.0
