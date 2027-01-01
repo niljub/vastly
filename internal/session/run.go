@@ -23,6 +23,7 @@ import (
 	"github.com/niljub/vastly/internal/envfile"
 	"github.com/niljub/vastly/internal/hf"
 	"github.com/niljub/vastly/internal/launch"
+	"github.com/niljub/vastly/internal/picker"
 	"github.com/niljub/vastly/internal/sshx"
 	"github.com/niljub/vastly/internal/vast"
 	"github.com/niljub/vastly/internal/vram"
@@ -120,9 +121,19 @@ func ContextFor(m catalog.Model, override int) int {
 	return ctx
 }
 
+type listing struct {
+	offers []vast.Offer
+	rank   vast.RankOpts
+}
+
 func (rt *Runtime) Price(m catalog.Model, context int, f vast.Filter) (vast.PriceRange, vram.Estimate, error) {
+	list, est, err := rt.search(m, context, f)
+	return vast.SummarizePricesOpts(list.offers, list.rank), est, err
+}
+
+func (rt *Runtime) search(m catalog.Model, context int, f vast.Filter) (listing, vram.Estimate, error) {
 	if err := RequireWeightSize(m); err != nil {
-		return vast.PriceRange{}, vram.Estimate{}, err
+		return listing{}, vram.Estimate{}, err
 	}
 	ctx := ContextFor(m, context)
 	est := EstimateVRAM(m, ctx)
@@ -134,7 +145,7 @@ func (rt *Runtime) Price(m catalog.Model, context int, f vast.Filter) (vast.Pric
 		f.DiskGB = launch.DiskGB(m)
 	}
 	if !validRate(f.MaxPrice) {
-		return vast.PriceRange{}, est, fmt.Errorf("max price must be finite and positive")
+		return listing{}, est, fmt.Errorf("max price must be finite and positive")
 	}
 	if f.MinRealDownMBps <= 0 {
 		f.MinRealDownMBps = 30
@@ -145,13 +156,10 @@ func (rt *Runtime) Price(m catalog.Model, context int, f vast.Filter) (vast.Pric
 	f.ExcludeMachines, f.ExcludeHosts = slowM, slowH
 	offers, err := rt.Vast.SearchOffers(f)
 	if err != nil {
-		return vast.PriceRange{}, est, err
+		return listing{}, est, err
 	}
 	offers = vast.FilterOffers(offers, f)
-	return vast.SummarizePricesOpts(offers, vast.RankOpts{
-		ModelBytes:   catalog.DownloadBytes(m),
-		MeasuredMBps: measured,
-	}), est, nil
+	return listing{offers: offers, rank: vast.RankOpts{ModelBytes: catalog.DownloadBytes(m), MeasuredMBps: measured}}, est, nil
 }
 
 func PrintPrice(w io.Writer, m catalog.Model, est vram.Estimate, pr vast.PriceRange, maxPrice float64, diskGB int) {
@@ -192,6 +200,8 @@ type UpOptions struct {
 	MaxPrice        float64
 	Backend         string
 	Yes             bool
+	Pick            picker.Select
+	Usable          time.Duration
 	Timeout         time.Duration
 	EnvPath         string
 	Hold            bool
@@ -362,19 +372,35 @@ func (rt *Runtime) upOnce(ctx context.Context, opt UpOptions, lease *activeLease
 	f.MaxPrice = opt.MaxPrice
 	f.MinRealDownMBps = opt.MinRealDownMBps
 	f.DiskGB = launch.ResolveDiskGB(m, opt.DiskGB)
-	pr, est, err := rt.Price(m, opt.Context, f)
+	list, est, err := rt.search(m, opt.Context, f)
 	if err != nil {
 		return err
+	}
+	pr := vast.SummarizePricesOpts(list.offers, list.rank)
+	picking := opt.Pick != nil && !opt.Yes
+	if picking {
+		pr.ChosenOffer = vast.Offer{}
 	}
 	PrintPrice(rt.out(), m, est, pr, opt.MaxPrice, f.DiskGB)
 	if pr.Count == 0 {
 		return fmt.Errorf("no live offers fit this model under $%g/hr", opt.MaxPrice)
 	}
 	offer := pr.ChosenOffer
+	if picking {
+		id, err := opt.Pick(ctx, in, list.rows(opt.Usable), f.DiskGB, opt.Usable)
+		if err != nil {
+			return err
+		}
+		offer, err = list.lookup(id)
+		if err != nil {
+			return err
+		}
+		pr.ETAHigh = list.rank.ETA(offer)
+	}
 	if offer.ID <= 0 || !validRate(offer.DPHTotal) || offer.DPHTotal > opt.MaxPrice {
 		return errors.New("missing or invalid offer quote")
 	}
-	fmt.Fprintf(rt.out(), "offer %d: %dx %s, %d GB disk, quoted $%g/hr%s\n  plus transfer, not limited by --max-price: %s, runtime image unknown\n", offer.ID, offer.NumGPUs, offer.GPUName, f.DiskGB, offer.DPHTotal, dcMark(offer), modelTransfer(offer, catalog.DownloadBytes(m)))
+	fmt.Fprintf(rt.out(), "offer %d: %dx %s, %d GB disk, quoted $%g/hr%s\n  plus transfer, not limited by --max-price: %s, runtime image unknown\n", offer.ID, offer.NumGPUs, displayGPU(offer.GPUName), f.DiskGB, offer.DPHTotal, dcMark(offer), modelTransfer(offer, catalog.DownloadBytes(m)))
 	if deadline, ok := ctx.Deadline(); ok && pr.ETAHigh > time.Until(deadline) {
 		fmt.Fprintln(rt.err(), "warning: estimated startup may exceed the remaining timeout; startup can incur charges")
 	}
@@ -386,6 +412,18 @@ func (rt *Runtime) upOnce(ctx context.Context, opt UpOptions, lease *activeLease
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if picking {
+		latest, _, err := rt.search(m, opt.Context, f)
+		if err != nil {
+			return err
+		}
+		if err := latest.revalidate(offer); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	keyPath, err := config.SSHKeyPath()
 	if err != nil {
@@ -647,6 +685,9 @@ func (e sshUnavailableError) Error() string {
 }
 
 func (rt *Runtime) retryNextHost(opt UpOptions, f vast.Filter, offer vast.Offer, reason string, mbps float64) error {
+	if opt.Pick != nil && !opt.Yes {
+		return fmt.Errorf("selected offer %d failed (%s); run up to choose again", offer.ID, reason)
+	}
 	next := opt.Attempt + 1
 	if next >= opt.MaxRetries {
 		return fmt.Errorf("%s after %d hosts", reason, opt.MaxRetries)

@@ -17,6 +17,7 @@ import (
 	"github.com/niljub/vastly/internal/envfile"
 	"github.com/niljub/vastly/internal/hf"
 	"github.com/niljub/vastly/internal/launch"
+	"github.com/niljub/vastly/internal/picker"
 	"github.com/niljub/vastly/internal/session"
 	"github.com/niljub/vastly/internal/vast"
 	"github.com/niljub/vastly/internal/vram"
@@ -338,6 +339,8 @@ func upCmd() *cobra.Command {
 	var maxPrice float64
 	var backendOverride string
 	var yes bool
+	var mode string
+	var usable time.Duration
 	var replaceID int64
 	var envPath string
 	var timeout time.Duration
@@ -359,6 +362,15 @@ func upCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if usable <= 0 {
+				return fmt.Errorf("--duration must be positive")
+			}
+			if mode != "auto" && mode != "off" && mode != "plain" {
+				return fmt.Errorf("--picker must be auto, off or plain")
+			}
+			if yes && mode == "plain" {
+				return fmt.Errorf("--picker plain requires confirmation and cannot be combined with --yes")
+			}
 			if flags.minRealDown <= 0 || timeout <= 0 || pullStall <= 0 || pullTimeout <= 0 {
 				return fmt.Errorf("speed thresholds and timeouts must be positive")
 			}
@@ -379,7 +391,9 @@ func upCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			rt.Stdin, rt.Stdout, rt.Stderr = cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()
 			return rt.Up(session.UpOptions{
+				Pick: picker.New(mode, rt.Stdin, rt.Stdout), Usable: usable,
 				Model:           m,
 				Context:         context,
 				MaxPrice:        maxPrice,
@@ -401,6 +415,8 @@ func upCmd() *cobra.Command {
 	cmd.Flags().IntVar(&context, "context", 0, "context length")
 	cmd.Flags().Float64Var(&maxPrice, "max-price", config.DefaultMaxPrice, "maximum hourly quote for requested allocation, excluding transfer charges")
 	cmd.Flags().StringVar(&backendOverride, "backend", "", "vllm or llamacpp")
+	cmd.Flags().DurationVar(&usable, "duration", time.Hour, "expected usable inference time for comparison only (e.g. 20m), not a shutdown timer")
+	cmd.Flags().StringVar(&mode, "picker", "auto", "compare offers before confirmation: auto (terminal), plain (enter ID), off (automatic choice); --yes skips selection")
 	cmd.Flags().BoolVar(&yes, "yes", false, "authorize initial and retry offers up to --max-price without prompting")
 	cmd.Flags().StringVar(&envPath, "env-file", "", "write settings to this dotenv file (default: private endpoint.env in the Vastly config directory)")
 	cmd.Flags().Int64Var(&replaceID, "replace-id", 0, "destroy this previously recorded instance after verifying it has no active local session")

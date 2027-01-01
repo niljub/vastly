@@ -42,7 +42,7 @@ func TestCLISilentHandshakeCleanup(t *testing.T) {
 	if packaged := os.Getenv("VASTLY_TEST_PACKAGED_CLI"); packaged != "" {
 		binary = packaged
 	}
-	for _, stage := range []string{"handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages", "hangup", "crash", "ready", "ready-crash", "vanished", "invalid-key"} {
+	for _, stage := range []string{"pick-exit", "pick-decline", "pick-changed", "pick-gone", "pick-host", "pick-transfer", "pick-refused", "handshake", "session-open", "conflict-200", "conflict-409", "accepted-409", "partial-pages", "hangup", "crash", "ready", "ready-crash", "vanished", "invalid-key"} {
 		t.Run(stage, func(t *testing.T) { interruptSSH(t, binary, stage) })
 	}
 }
@@ -127,6 +127,8 @@ func interruptSSH(t *testing.T, binary, stage string) {
 	var creates, deletes, verified int
 	var active *vast.Instance
 	var badKey bool
+	picking := strings.HasPrefix(stage, "pick-")
+	var searches, keys int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -151,12 +153,48 @@ func interruptSSH(t *testing.T, binary, stage string) {
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = io.WriteString(w, "x")
 		case "/api/v0/bundles/":
-			_ = enc.Encode(vast.SearchResponse{Offers: []vast.Offer{{
+			offers := []vast.Offer{{
 				ID: 7, MachineID: 10, HostID: 11, GPURAM: 49152, GPUTotalRAM: 49152, GPUName: "L40S", NumGPUs: 1,
 				ComputeCap: 890, CUDAMaxGood: 12.9, GPUMemBW: 864, Rentable: true, DiskSpace: 200,
 				CPUArch: "amd64", Verification: "verified", Reliability2: 0.99, InetDown: 800, DPHTotal: 0.42,
-			}}})
+			}}
+			if picking {
+				searches++
+				var query struct {
+					Storage int `json:"allocated_storage"`
+				}
+				if json.NewDecoder(r.Body).Decode(&query) != nil || query.Storage != 100 {
+					t.Error("wrong storage quote")
+				}
+				high, free := vast.Rate(1), vast.Rate(0)
+				choice := offers[0]
+				offers[0].InetDownCost = &high
+				choice.ID, choice.HostID, choice.MachineID, choice.DPHTotal, choice.InetDownCost = 8, 12, 13, 0.5, &free
+				if searches > 1 {
+					switch stage {
+					case "pick-changed":
+						choice.DPHTotal = 0.51
+					case "pick-host":
+						choice.HostID++
+					case "pick-transfer":
+						choice.InetDownCost = &high
+					case "pick-gone":
+						choice.Rentable = false
+					}
+				}
+				offers = append(offers, choice)
+			}
+			_ = enc.Encode(vast.SearchResponse{Offers: offers})
+		case "/api/v0/asks/8/":
+			creates++
+			var req vast.CreateRequest
+			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Disk != 100 {
+				t.Error("wrong rental storage")
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"success":false,"error":"invalid_args","msg":"offer unavailable"}`)
 		case "/api/v0/ssh/":
+			keys++
 			_, _ = io.WriteString(w, `{"success":true,"ssh_keys":[]}`)
 		case "/api/v0/asks/7/":
 			creates++
@@ -226,6 +264,39 @@ func interruptSSH(t *testing.T, binary, stage string) {
 		cmd.Dir = dir
 		cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "VASTLY_CONFIG_DIR=" + cfg, "VASTLY_VAST_URL=" + srv.URL, "VASTLY_HF_URL=" + srv.URL, "VAST_API_KEY=synthetic-vast", "HF_TOKEN=synthetic-hf", "VASTLY_SSH_HOST_FINGERPRINT=" + fingerprint}
 		return cmd
+	}
+	if picking {
+		cmd := command("up", "qwen2.5-coder-7b", "--picker", "plain", "--duration", "10m", "--disk", "100")
+		input := "h\nd\ne\nt\n8\ny\n"
+		wantSearch, wantCreate := 2, 0
+		switch stage {
+		case "pick-exit":
+			input = "h\nq\n"
+			wantSearch = 1
+		case "pick-decline":
+			input = "8\nn\n"
+			wantSearch = 1
+		case "pick-refused":
+			wantCreate = 1
+		}
+		cmd.Stdin = strings.NewReader(input)
+		out, err := cmd.CombinedOutput()
+		mu.Lock()
+		defer mu.Unlock()
+		if err == nil || ctx.Err() != nil || searches != wantSearch || creates != wantCreate || (wantCreate == 0 && keys != 0) || deletes != 0 {
+			t.Fatalf("searches=%d creates=%d keys=%d deletes=%d err=%v\n%s", searches, creates, keys, deletes, err, out)
+		}
+		text := string(out)
+		if !strings.Contains(text, "10m0s usable") || !strings.Contains(text, "Offer 8 ") || strings.Index(text, "Offer 8 ") >= strings.Index(text, "Offer 7 ") || strings.Contains(text, "\x1b") {
+			t.Fatalf("bad comparison: %s", out)
+		}
+		if stage != "pick-exit" && (!strings.Contains(text, "offer 8:") || !strings.Contains(text, "rent this GPU?")) {
+			t.Fatalf("wrong selection: %s", out)
+		}
+		if stage == "pick-refused" && !strings.Contains(text, "selected offer 8 failed") {
+			t.Fatalf("wrong refusal: %s", out)
+		}
+		return
 	}
 	up := command("up", "qwen2.5-coder-7b", "--yes", "--timeout", "1m")
 	if strings.HasPrefix(stage, "conflict-") {
