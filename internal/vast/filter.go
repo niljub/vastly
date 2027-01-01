@@ -207,6 +207,11 @@ type RankOpts struct {
 	MeasuredMBps map[int64]float64 // keyed by machine_id, then host_id fallback
 }
 
+// ETA uses the same conservative estimate for summaries and individual offers.
+func (opt RankOpts) ETA(o Offer) time.Duration {
+	return ConservativeETA(opt.ModelBytes, HostDownloadMBps(o, measuredFor(o, opt.MeasuredMBps)))
+}
+
 func measuredFor(o Offer, m map[int64]float64) float64 {
 	if m == nil {
 		return 0
@@ -290,7 +295,7 @@ func SummarizePricesOpts(offers []Offer, opt RankOpts) PriceRange {
 	chosen, _ := BestOfferOpts(offers, opt)
 	low, high := time.Duration(0), time.Duration(0)
 	for _, o := range offers {
-		eta := ConservativeETA(opt.ModelBytes, HostDownloadMBps(o, measuredFor(o, opt.MeasuredMBps)))
+		eta := opt.ETA(o)
 		if low == 0 || eta < low {
 			low = eta
 		}
@@ -303,9 +308,9 @@ func SummarizePricesOpts(offers []Offer, opt RankOpts) PriceRange {
 		Cheapest:      cheapest.DPHTotal,
 		Typical:       typicalPrice,
 		Fastest:       fastest.DPHTotal,
-		CheapestETA:   ConservativeETA(opt.ModelBytes, HostDownloadMBps(cheapest, measuredFor(cheapest, opt.MeasuredMBps))),
-		TypicalETA:    ConservativeETA(opt.ModelBytes, HostDownloadMBps(typical, measuredFor(typical, opt.MeasuredMBps))),
-		FastestETA:    ConservativeETA(opt.ModelBytes, HostDownloadMBps(fastest, measuredFor(fastest, opt.MeasuredMBps))),
+		CheapestETA:   opt.ETA(cheapest),
+		TypicalETA:    opt.ETA(typical),
+		FastestETA:    opt.ETA(fastest),
 		ETALow:        low,
 		ETAHigh:       high,
 		CheapestOffer: cheapest,

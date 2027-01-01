@@ -13,7 +13,7 @@
 **Rent a GPU on [Vast.ai](https://vast.ai), run an open model on it, and use it
 like the OpenAI API. One command to start, one to stop.**
 
-Vastly picks a matching offer, asks before renting, starts vLLM or llama.cpp,
+Vastly lets you compare matching offers, asks before renting, starts vLLM or llama.cpp,
 and opens a private endpoint on your computer through SSH. When you stop, it
 deletes the GPU and checks that it is gone.
 
@@ -43,7 +43,7 @@ export VAST_API_KEY=...
 vastly price qwen2.5-coder-7b --max-price 0.40
 ```
 
-**4. Start.** Review the offer, type `y`, and leave this terminal open. The first
+**4. Start.** Choose an offer, review the quote, type `y`, and leave this terminal open. The first
 start can take 25 minutes, because the vLLM image alone is about 11 GB.
 
 ```bash
@@ -160,6 +160,36 @@ Not unless you verify the SSH host yourself. By default, any host key is accepte
   three minutes of completion are allowed to continue. Use `vastly hosts` to inspect the seven-day
   cache and `vastly hosts clear` to reset it.
 
+### Compare offers before renting
+
+For a short session, try `vastly up qwen2.5-coder-7b --duration 20m`.
+In a terminal, `up` lists matching offers by estimated total cost, lowest first.
+Use the arrow keys or `j` and `k` to move. Sort with `h` (hourly quote including
+requested disk), `d` (model download cost), `e` (startup ETA) or `t` (total).
+Press the same key again to reverse the order. Unknowns stay last. The
+highlight follows the same offer ID. Press Enter to review the selected
+quote, then confirm separately. Esc, `q` or Ctrl-C cancels selection.
+
+The estimate adds one model download (decimal GB × host price per GB) to
+the hourly quote multiplied by startup hours plus usable inference hours.
+Startup uses the host-specific model download ETA as a proxy. Image pull,
+model loading and other delays can add billed time. Image transfer, uploads
+and repeated downloads are excluded. Missing prices or ETAs make the
+corresponding estimates unknown. **`--duration` defaults to 1h and only
+affects the comparison.** It does not stop the rental or cap your bill.
+
+Small or unsupported terminals use plain text. Enter a sort key, an offer ID
+or `q`, followed by Enter. Use `--picker plain` to request this even with
+redirected streams. With `--picker off` or redirected input or output in the
+default `auto` mode, Vastly proposes its usual ranked offer for confirmation.
+`--yes` bypasses selection and confirmation and cannot be combined with
+`--picker plain`.
+
+After confirmation, Vastly checks the selected offer against a fresh search
+with the same filters and disk allocation. If the offer disappears, changes
+host, hardware or price, or fails to start, Vastly stops. Run `up` again to
+choose another offer. The startup deadline includes selection and confirmation.
+
 ### Costs and startup
 
 `--max-price` defaults to **$1.20/hour** and must be finite and positive.
@@ -181,13 +211,13 @@ destroys the rental. Cleanup retries for up to two minutes too, then keeps the
 lease for `vastly down`. `status` reports estimates. Check provider
 billing for actual charges.
 
-Interactive retries require confirmation. **`up --yes` authorizes the initial
+With automatic selection, retries require confirmation by default. **`up --yes` authorizes the initial
 offer and retries up to the cap**. Up to three hosts may be tried. The default
 startup budget is `--timeout 45m` across attempts, including confirmation,
 with `--pull-stall 15m` and `--pull-timeout 25m`
 for image pulls. Once Vast reports a host running, it has three minutes to accept
-SSH. After that Vastly deletes the rental, confirms the deletion and offers the
-next host. It does not try another host if the SSH key is rejected or the host
+SSH. After that Vastly deletes the rental, confirms the deletion and, with
+automatic selection, offers the next host. It does not try another host if the SSH key is rejected or the host
 key does not match. The vLLM image is about 11 GB, so starting it can take 25 minutes. Cleanup has a separate time budget. A ready session keeps
 running, and billing continues until the provider ends the rental.
 
