@@ -163,15 +163,34 @@ func (t *table) fits(width, height int) bool {
 func (t *table) screen(width, height int) string {
 	var b strings.Builder
 	b.WriteString("\x1b[H\x1b[2J")
-	b.WriteString(t.summary + "\r\n")
 	if !t.fits(width, height) {
-		fmt.Fprintf(&b, "%s\r\n", t.heading())
-		for i, v := range t.rows[t.cursor].fields() {
-			fmt.Fprintf(&b, "%s %s  ", headers[i], v)
+		// After a resize, keep the selection on the first line. Leave the
+		// last column unused to avoid automatic wrapping and scrolling.
+		r := t.rows[t.cursor]
+		fields := r.fields()
+		lines := []string{
+			fmt.Sprintf("Offer %d  (%d/%d)", r.ID, t.cursor+1, len(t.rows)),
+			fmt.Sprintf("Total $%s  $%s/hr", fields[9], fields[3]),
+			fmt.Sprintf("Model $%s  ETA %s", fields[5], fields[6]),
+			fields[1] + "  " + fields[2] + " MB/GPU",
+			"j/k move  Enter review  Esc/q cancel",
 		}
-		fmt.Fprintf(&b, "\r\n%d/%d   j/k move   Enter review   Esc/q cancel", t.cursor+1, len(t.rows))
+		limit := max(0, width-1)
+		if len(lines[0]) > limit {
+			lines[0] = fields[0]
+		}
+		for i, line := range lines[:min(len(lines), max(0, height))] {
+			if i > 0 {
+				b.WriteString("\r\n")
+			}
+			if len(line) > limit {
+				line = strings.Repeat(".", min(3, limit))
+			}
+			b.WriteString(line)
+		}
 		return b.String()
 	}
+	b.WriteString(t.summary + "\r\n")
 	fmt.Fprintf(&b, "%s\r\n", t.heading())
 	line := func(prefix string, fields []string) {
 		b.WriteString(prefix)

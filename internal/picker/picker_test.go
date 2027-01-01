@@ -57,10 +57,24 @@ func TestKeysAndResize(t *testing.T) {
 			t.Fatal(id, err)
 		}
 	}
-	reader := bufio.NewReader(strings.NewReader("\x1b[A\x1b[B\ry\n"))
-	for _, want := range []byte{'k', 'j', '\r', 'y'} {
-		if got := readKey(reader); got != want {
-			t.Fatal(got)
+}
+
+func TestFragmentedKeys(t *testing.T) {
+	for sequence, want := range map[string]string{
+		"\x1b[A\x1b[B\ry\n":                   "kj\ry\n",
+		"\x1bOB\x1bOA":                        "jk",
+		"\x1b[C\x1b[D\x1bOH\x1b[6~\x1b[1;5Cj": "j",
+		"\x1b[\x03":                           "\x03",
+	} {
+		var decoder keyDecoder
+		var got strings.Builder
+		for _, b := range []byte(sequence) {
+			if k := decoder.feed(b); k != 0 {
+				got.WriteByte(k)
+			}
+		}
+		if got.String() != want {
+			t.Errorf("%q decoded as %q, want %q", sequence, got.String(), want)
 		}
 	}
 }

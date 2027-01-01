@@ -99,22 +99,46 @@ func (t *table) key(k byte) (int64, error) {
 	return 0, nil
 }
 
-func readKey(in *bufio.Reader) byte {
-	k, err := in.ReadByte()
-	if err != nil {
-		return 4
+// A standalone Esc and a cursor key start with the same byte. Allow a
+// short inter-byte delay for terminals that split CSI and SS3 sequences.
+const escapeDelay = 100 * time.Millisecond
+
+type keyDecoder struct {
+	prefix  byte
+	timeout <-chan time.Time
+}
+
+func (d *keyDecoder) feed(b byte) byte {
+	if b == 27 {
+		d.prefix = b
+		d.timeout = time.After(escapeDelay)
+		return 0
 	}
-	if k == 27 && in.Buffered() >= 2 {
-		seq, _ := in.Peek(2)
-		if string(seq) == "[A" || string(seq) == "[B" {
-			k = 'j'
-			if seq[1] == 'A' {
-				k = 'k'
-			}
-			_, _ = in.Discard(2)
+	if d.prefix == 0 || b == 3 || b == 4 {
+		return b
+	}
+	if d.prefix == 27 {
+		if b != '[' && b != 'O' {
+			return 27
 		}
+		d.prefix = b
+		d.timeout = time.After(escapeDelay)
+		return 0
 	}
-	return k
+	// Consume parameters and intermediates through the final byte. Unsupported
+	// keys (e.g. Right, Home, Page Down) have no picker action.
+	if b >= 0x20 && b <= 0x3f {
+		d.timeout = time.After(escapeDelay)
+		return 0
+	}
+	*d = keyDecoder{}
+	switch b {
+	case 'A':
+		return 'k'
+	case 'B':
+		return 'j'
+	}
+	return 0
 }
 
 func (t *table) run(ctx context.Context, in *bufio.Reader, out *os.File, width, height int) (int64, error) {
@@ -125,12 +149,20 @@ func (t *table) run(ctx context.Context, in *bufio.Reader, out *os.File, width, 
 		return 0, err
 	}
 	keys := make(chan byte, 1)
+	var decoder keyDecoder
+	read := func() {
+		b, err := in.ReadByte()
+		if err != nil {
+			b = 4
+		}
+		keys <- b
+	}
 	// Only one outstanding read. Never consume a byte from the rent prompt.
 	for {
 		if _, err := io.WriteString(out, t.screen(width, height)); err != nil {
 			return 0, err
 		}
-		go func() { keys <- readKey(in) }()
+		go read()
 	wait:
 		for {
 			select {
@@ -144,7 +176,18 @@ func (t *table) run(ctx context.Context, in *bufio.Reader, out *os.File, width, 
 						return 0, err
 					}
 				}
-			case k := <-keys:
+			case <-decoder.timeout:
+				if decoder.prefix == 27 {
+					return 0, errCancelled
+				}
+				// Incomplete sequence. The byte read is still outstanding.
+				decoder = keyDecoder{}
+			case b := <-keys:
+				k := decoder.feed(b)
+				if k == 0 {
+					go read()
+					continue
+				}
 				id, err := t.key(k)
 				if err != nil || id != 0 {
 					return id, err
